@@ -250,6 +250,18 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
       (let ((whisper--ffmpeg-input-device nil))
         (should-error (whisper--record-command "out.wav"))))))
 
+(ert-deftest whisper-test-temp-file-expanded ()
+  "FFmpeg and curl do not expand \"~\" in file names."
+  (with-temp-buffer
+    (should (zerop (call-process
+                    (expand-file-name invocation-name invocation-directory) nil t nil
+                    "-Q" "--batch"
+                    "--eval" "(setq temporary-file-directory \"~/some-dir/\")"
+                    "-L" (file-name-directory (locate-library "whisper"))
+                    "-l" "whisper"
+                    "--eval" "(princ whisper--temp-file)")))
+    (should (equal (buffer-string) (expand-file-name "~/some-dir/emacs-whisper.wav")))))
+
 ;;;; Output
 
 (defun whisper-test--parse (json)

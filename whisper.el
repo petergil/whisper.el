@@ -319,7 +319,8 @@ This hook will be run in the original buffer the text was just inserted."
      "whisper.cpp/")))
 
 (defvar whisper--temp-file
-  (concat (temporary-file-directory) "emacs-whisper.wav")
+  ;; Expanded as external programs do not understand "~"
+  (expand-file-name "emacs-whisper.wav" (temporary-file-directory))
   "Location of the temporary audio file.")
 
 (defvar whisper--ffmpeg-input-format
