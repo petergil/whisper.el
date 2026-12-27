@@ -1,0 +1,357 @@
+;;; whisper-test.el --- Tests for whisper.el  -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Run with "make test".
+;;
+;; Requests go through the real curl to a stub HTTP server in this Emacs.  No
+;; audio is recorded, and whisper.cpp is not needed.
+;;
+;; Tests tagged `:integration' talk to a live lemonade server on
+;; localhost:13305, and are skipped when it, the model or espeak-ng is missing.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'ert)
+(require 'whisper)
+
+;;;; Helpers
+
+(defmacro whisper-test--with-env (&rest body)
+  "Run BODY with default settings, an audio file of its own and clean state.
+The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
+  (declare (indent 0) (debug t))
+  `(let* ((whisper--temp-file (make-temp-file "whisper-test-" nil ".wav" "not really audio"))
+          (whisper--marker (make-marker))
+          (whisper--point-buffer nil)
+          (whisper--ffmpeg-input-file nil)
+          (whisper--recording-process nil)
+          (whisper--transcribing-process nil)
+          (whisper--using-whispercpp nil)
+          (whisper-server-mode 'openai)
+          (whisper-server-baseurl nil)
+          (whisper-openai-api-key "secret")
+          (whisper-openai-model "some-model")
+          (whisper-language "en")
+          (whisper-translate nil)
+          (whisper-insert-text-at-point t)
+          (whisper-return-cursor 'start)
+          (whisper-before-transcription-hook '(whisper--check-buffer-read-only-p))
+          (whisper-after-transcription-hook nil)
+          (whisper-after-insert-hook nil)
+          (global-mode-string nil)
+          ;; For messages to have the same quotes in any locale
+          (text-quoting-style 'grave))
+     (unwind-protect (progn ,@body)
+       (delete-file whisper--temp-file))))
+
+(defun whisper-test--wait ()
+  "Wait until transcribing has ended, signaling any error from its sentinel."
+  ;; Emacs otherwise catches and only prints errors in sentinels
+  (let ((debug-on-error t)
+        (deadline (+ (float-time) 60)))
+    (while (whisper-transcribing-p)
+      (when (> (float-time) deadline)
+        (error "Timed out"))
+      (accept-process-output nil 0.05))
+    ;; The sentinel may run a little after the process has ended
+    (while (and (get-buffer whisper--stdout-buffer-name)
+                (< (float-time) deadline))
+      (accept-process-output nil 0.05))))
+
+(defun whisper-test--transcribe ()
+  "Transcribe into a buffer containing \"[]\", between the brackets.
+Return a list of the resulting text and the position of point."
+  (with-temp-buffer
+    (insert "[]")
+    (goto-char 2)
+    (whisper-run whisper--temp-file)
+    (whisper-test--wait)
+    (list (buffer-string) (point))))
+
+(defun whisper-test--error (thunk)
+  "Return the message of the error that calling THUNK signals."
+  (error-message-string (should-error (funcall thunk))))
+
+(defun whisper-test--serve (status body function)
+  "Call FUNCTION with the URL of a server answering with STATUS and BODY.
+If STATUS is nil it never answers.  Return the requests it got, last first."
+  (let* ((requests nil)
+         (server
+          (make-network-process
+           :name "whisper-test-server" :server t :host 'local :family 'ipv4
+           :service t :noquery t :coding 'binary
+           :filter
+           (lambda (connection data)
+             (let ((request (concat (process-get connection 'request) data)))
+               (process-put connection 'request request)
+               (when (and (string-match "\r\n\r\n" request)
+                          (let ((start (match-end 0))
+                                (case-fold-search t))
+                            (string-match "^content-length: \\([0-9]+\\)" request)
+                            (>= (- (length request) start)
+                                (string-to-number (match-string 1 request)))))
+                 (push request requests)
+                 (when status
+                   (process-send-string
+                    connection
+                    (format "HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                            status (string-bytes body) (encode-coding-string body 'utf-8)))
+                   (delete-process connection))))))))
+    (unwind-protect
+        (funcall function
+                 (format "http://127.0.0.1:%d/" (process-contact server :service)))
+      (delete-process server))
+    requests))
+
+(defun whisper-test--field-p (name value request)
+  "Non-nil if REQUEST has the form field NAME with VALUE."
+  (string-match-p (format "name=\"%s\"\r\n\r\n%s\r\n" (regexp-quote name) (regexp-quote value))
+                  request))
+
+;;;; Transcribing with a server
+
+(ert-deftest whisper-test-openai ()
+  (whisper-test--with-env
+    (let* (result
+           (requests
+            (whisper-test--serve
+             "200 OK" "{\"text\":\"blåbär\"}"
+             (lambda (url)
+               (let ((whisper-openai-api-baseurl url))
+                 (setq result (whisper-test--transcribe))))))
+           (request (car requests)))
+      (should (equal result '("[blåbär]" 2)))
+      (should (= (length requests) 1))
+      (should (string-prefix-p "POST /v1/audio/transcriptions " request))
+      (should (string-match-p "^Authorization: Bearer secret\r$" request))
+      (should (string-search "not really audio" request))
+      (should (whisper-test--field-p "model" "some-model" request))
+      (should (whisper-test--field-p "language" "en" request))
+      ;; Cleaned up
+      (should-not (get-buffer whisper--stdout-buffer-name))
+      (should-not (get-buffer whisper--stderr-buffer-name))
+      (should-not global-mode-string))))
+
+(ert-deftest whisper-test-openai-translate ()
+  (whisper-test--with-env
+    (let* ((whisper-translate t)
+           (request
+            (car (whisper-test--serve
+                  "200 OK" "{\"text\":\"x\"}"
+                  (lambda (url)
+                    (let ((whisper-openai-api-baseurl url))
+                      (whisper-test--transcribe)))))))
+      (should (string-prefix-p "POST /v1/audio/translations " request))
+      (should-not (string-search "name=\"language\"" request)))
+    (let ((whisper-translate t)
+          (whisper-openai-model "gpt-4o-transcribe"))
+      (should (string-search "can't translate" (whisper-test--error #'whisper-test--transcribe))))))
+
+(ert-deftest whisper-test-openai-needs-key ()
+  (whisper-test--with-env
+    (let ((whisper-openai-api-key nil))
+      (should (string-search "API key not set" (whisper-test--error #'whisper-test--transcribe))))))
+
+(ert-deftest whisper-test-remote ()
+  (whisper-test--with-env
+    (let* ((whisper-server-mode 'remote)
+           result
+           (request
+            (car (whisper-test--serve
+                  "200 OK" "{\"text\":\"hello\"}"
+                  (lambda (url)
+                    (let ((whisper-server-baseurl url))
+                      (setq result (whisper-test--transcribe))))))))
+      (should (equal (car result) "[hello]"))
+      (should (string-prefix-p "POST /inference " request))
+      (should (whisper-test--field-p "response_format" "json" request)))))
+
+(ert-deftest whisper-test-server-error ()
+  (whisper-test--with-env
+    (whisper-test--serve
+     "400 Bad Request" "{\"error\":{\"message\":\"no such model\"}}"
+     (lambda (url)
+       (let ((whisper-openai-api-baseurl url))
+         (should (equal (whisper-test--error #'whisper-test--transcribe)
+                        "Whisper server error: no such model")))))
+    (should-not (get-buffer whisper--stdout-buffer-name))))
+
+(ert-deftest whisper-test-connection-refused ()
+  (whisper-test--with-env
+    (let (closed)
+      (whisper-test--serve nil nil (lambda (url) (setq closed url)))
+      (let ((whisper-openai-api-baseurl closed))
+        (should (string-prefix-p "Whisper request failed: curl: (7)"
+                                 (whisper-test--error #'whisper-test--transcribe)))))
+    (should-not (get-buffer whisper--stdout-buffer-name))))
+
+(ert-deftest whisper-test-cancel ()
+  "Canceling is not reported as an error, and inserts nothing."
+  (whisper-test--with-env
+    (whisper-test--serve
+     nil nil
+     (lambda (url)
+       (let ((whisper-openai-api-baseurl url))
+         (with-temp-buffer
+           (whisper-run whisper--temp-file)
+           (should (whisper-transcribing-p))
+           (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+             (whisper-run))
+           (whisper-test--wait)
+           (should (equal (buffer-string) ""))))))))
+
+;;;; Transcribing with a command
+
+(ert-deftest whisper-test-subprocess ()
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp nil))
+      (cl-letf (((symbol-function 'whisper-command)
+                 (lambda (_file) '("printf" "\\n  some text \\n"))))
+        (should (equal (whisper-test--transcribe) '("[some text]" 2))))
+      (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("true"))))
+        (should (equal (whisper-test--error #'whisper-test--transcribe)
+                       "Whisper command produced no output")))
+      (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("no-such-program"))))
+        (should (string-search "Couldn't find no-such-program"
+                               (whisper-test--error #'whisper-test--transcribe)))))))
+
+(ert-deftest whisper-test-command ()
+  (let ((whisper--install-path "/w/")
+        (whisper-install-directory "/")
+        (whisper-model "base")
+        (whisper-quantize nil)
+        (whisper-use-threads 3)
+        (whisper-translate t)
+        (whisper-language "sv")
+        (whisper-show-progress-in-mode-line nil))
+    (let ((args (cdr (whisper-command "in.wav"))))
+      (should (equal args '("--threads" "3" "--translate" "--language" "sv"
+                            "--model" "/whisper.cpp/models/ggml-base.bin"
+                            "--no-timestamps" "--file" "in.wav"))))
+    (let ((whisper-quantize "q5_0"))
+      (should (equal (whisper--model-file t) "/whisper.cpp/models/ggml-base-q5_0.bin")))))
+
+(ert-deftest whisper-test-record-command ()
+  (cl-letf (((symbol-function 'executable-find) #'always))
+    (let ((whisper--ffmpeg-input-format "pulse")
+          (whisper--ffmpeg-input-device "default")
+          (whisper--ffmpeg-input-file nil)
+          (whisper-recording-timeout 300))
+      (should (equal (whisper--record-command "out.wav")
+                     '("ffmpeg" "-f" "pulse" "-i" "default" "-t" "300"
+                       "-ar" "16000" "-y" "out.wav")))
+      ;; Files are not cut off
+      (let ((whisper--ffmpeg-input-file "in.mp3"))
+        (should (equal (whisper--record-command "out.wav")
+                       '("ffmpeg" "-i" "in.mp3" "-ar" "16000" "-y" "out.wav"))))
+      (let ((whisper--ffmpeg-input-device nil))
+        (should-error (whisper--record-command "out.wav"))))))
+
+;;;; Output
+
+(defun whisper-test--parse (json)
+  "Return the text in the server response JSON."
+  (with-temp-buffer
+    (insert json)
+    (whisper--pre-process-json-output)
+    (buffer-string)))
+
+(ert-deftest whisper-test-parse-response ()
+  (should (equal (whisper-test--parse "{\"text\":\" hi\"}") " hi"))
+  (should (equal (whisper-test--parse "{\"text\":\"\"}") ""))
+  (pcase-dolist (`(,json ,message)
+                 '(("{\"error\":{\"message\":\"100% bad\"}}" "100% bad")
+                   ("{\"error\":\"plain\"}" "plain")
+                   ("{\"error\":{\"message\":\"a\",\"details\":{\"response\":{\"error\":{\"message\":\"b\"}}}}}"
+                    "a: b")
+                   ("{\"error\":null}" "{\"error\":null}")
+                   ("[1]" "[1]")
+                   ("<html>502</html>\n" "<html>502</html>")
+                   ("" "empty response")))
+    (should (equal (whisper-test--error (lambda () (whisper-test--parse json)))
+                   (concat "Whisper server error: " message)))))
+
+(ert-deftest whisper-test-cursor-and-hooks ()
+  (whisper-test--with-env
+    (let* ((whisper-server-mode nil)
+           (whisper-install-whispercpp nil)
+           (inserted 0)
+           (whisper-after-transcription-hook (list (lambda () (upcase-region (point-min) (point-max)))))
+           (whisper-after-insert-hook (list (lambda () (cl-incf inserted)))))
+      (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("printf" "abc"))))
+        (let ((whisper-return-cursor 'end))
+          (should (equal (whisper-test--transcribe) '("[ABC]" 5))))
+        (should (= inserted 1))
+        ;; Into a buffer of its own
+        (let ((whisper-insert-text-at-point nil)
+              (whisper-display-transcription-buffer nil)
+              (whisper-transcription-buffer-name-function (lambda () "*whisper-test*")))
+          (should (equal (whisper-test--transcribe) '("[]" 2)))
+          (with-current-buffer "*whisper-test*"
+            (should (equal (buffer-string) "ABC"))
+            (kill-buffer)))))))
+
+(ert-deftest whisper-test-read-only-buffer ()
+  (whisper-test--with-env
+    (with-temp-buffer
+      (setq buffer-read-only t)
+      (should-error (whisper-run whisper--temp-file))
+      (should-not (whisper-transcribing-p)))))
+
+;;;; Settings
+
+(ert-deftest whisper-test-server-address ()
+  (let ((whisper-server-baseurl "http://example.org:1234"))
+    (should (equal (whisper--server-base-url) "http://example.org:1234"))
+    (should (equal (whisper--server-host) "example.org"))
+    (should (equal (whisper--server-port) 1234)))
+  (let ((whisper-server-baseurl nil))
+    (should (equal (whisper--server-base-url) "http://127.0.0.1:8642"))))
+
+(ert-deftest whisper-test-model-consistency ()
+  (cl-flet ((ok-p (model language &optional quantize)
+              (let ((whisper-model model)
+                    (whisper-language language)
+                    (whisper-quantize quantize))
+                (condition-case nil
+                    (progn (whisper--check-model-consistency) t)
+                  (error nil)))))
+    (should (ok-p "base" "auto"))
+    (should (ok-p "base.en" "en"))
+    (should (ok-p "large-v3-turbo" "sv" "q5_0"))
+    (should-not (ok-p "base.en" "sv"))
+    (should-not (ok-p "base" "swedish"))
+    (should-not (ok-p "huge" "en"))
+    (should-not (ok-p "base" "en" "q9"))))
+
+(ert-deftest whisper-test-select-language ()
+  (let ((whisper-language "en"))
+    (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "Swedish")))
+      (whisper-select-language))
+    (should (equal whisper-language "sv"))))
+
+;;;; Live server
+
+(ert-deftest whisper-test-lemonade ()
+  :tags '(:integration)
+  (let ((url "http://localhost:13305/")
+        (model "cohere-transcribe2-nano-FLM"))
+    (skip-unless (executable-find "espeak-ng"))
+    (skip-unless (zerop (call-process "curl" nil nil nil "-s" "-f" "-m" "2" "-o" "/dev/null"
+                                      (concat url "v1/models/" model))))
+    (whisper-test--with-env
+      (let ((whisper-openai-api-baseurl url)
+            (whisper-openai-model model))
+        (should (zerop (call-process "espeak-ng" nil nil nil "-w" whisper--temp-file
+                                     "The quick brown fox jumps over the lazy dog.")))
+        (should (string-match-p "brown fox" (car (whisper-test--transcribe))))
+        ;; The real thing nests the message
+        (let ((whisper-language "auto"))
+          (should (string-search "no language 'auto'"
+                                 (whisper-test--error #'whisper-test--transcribe))))))))
+
+(provide 'whisper-test)
+;;; whisper-test.el ends here

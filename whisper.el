@@ -34,6 +34,10 @@
 (require 'url-parse)
 (require 'whisper-languages)
 
+;; Defined further down, or in other packages
+(defvar whisper--install-path)
+(defvar eat-terminal)
+
 ;;; User facing options
 
 (defgroup whisper ()
@@ -224,6 +228,7 @@ non-interactive scripting where user only intends to run the functions in
 By default we create a timestamp based new buffer, but if you prefer to name
 it something simple and deterministic to avoid proliferation of such buffers
 then set it to `whisper--simple-transcription-buffer-name' instead."
+  :type 'function
   :group 'whisper)
 
 (define-obsolete-variable-alias 'whisper-return-cursor-to-start 'whisper-return-cursor "0.4.6")
@@ -237,7 +242,9 @@ Otherwise, the cursor remains at the end of the inserted transcription."
   :type 'boolean
   :set (lambda (sym val)
          (set-default sym val)
-         (setq whisper-return-cursor (if val 'start 'end)))
+         ;; Defined below
+         (with-suppressed-warnings ((free-vars whisper-return-cursor))
+           (setq whisper-return-cursor (if val 'start 'end))))
   :group 'whisper)
 
 (defcustom whisper-return-cursor whisper-return-cursor-to-start
@@ -570,7 +577,7 @@ Signal an error with the server's message if there is no transcribed text."
     (delete-region (point) (point-max))))
 
 (defun whisper--insert-text (text)
-  "Inserts transcribed text in current buffer according to context."
+  "Insert transcribed TEXT in current buffer according to context."
   (let ((mode major-mode))
     (cond
      ((eq mode 'ghostel-mode) (when (fboundp 'ghostel-send-string)
@@ -673,7 +680,7 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
 (defun whisper--transcribe-via-openai ()
   "Transcribe audio using OpenAI's Whisper API."
   (unless whisper-openai-api-key
-    (error "OpenAI API key not set. Please set whisper-openai-api-key"))
+    (error "OpenAI API key not set.  Please set whisper-openai-api-key"))
   (when (and whisper-translate (string= whisper-openai-model "gpt-4o-transcribe"))
     (error "\"gpt-4o-transcribe\" can't translate; please use \"whisper-1\" in `whisper-openai-model'"))
   (message "[-] Transcribing/Translating via OpenAI Whisper API")
@@ -776,7 +783,7 @@ When SKIP-START is non-nil, do not attempt to start a local server."
 (defun whisper--check-install-and-run (buffer status)
   "Run whisper after ensuring installation correctness.
 
-This is a horrible function, and in time due a rewrite. But for now I find this
+This is a horrible function, and in time due a rewrite.  But for now I find this
 amusing and a little bit instructive as to how it became a mess.
 
 To conduct and display installation progress, `compilation-mode' is used because
@@ -929,7 +936,7 @@ escapes me right now, to get let bindings work like synchronous code."
 (defun whisper-run (&optional arg)
   "Transcribe/translate audio using whisper.
 
-When ARG is given, uses a local file as input. Otherwise records the audio.
+When ARG is given, uses a local file as input.  Otherwise records the audio.
 
 This is a dwim function that does different things depending on current state:
 

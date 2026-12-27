@@ -189,6 +189,15 @@ You don't necessarily have to use OpenAI service. Whisper is served by other pro
       whisper-openai-api-key (getenv "MISTRAL_API_KEY"))
 #+end_src
 
+*** Development
+
+- =make test= runs the tests. They need =curl=, but neither whisper.cpp nor a microphone. The one tagged =:integration= uses a live [[https://lemonade-server.ai][lemonade]] server on =localhost:13305=, and is skipped if that, the model or =espeak-ng= is missing.
+- =make coverage= shows which lines the tests do not run.
+- =make lint= checks the git hook with shellcheck, and the Emacs Lisp files with the byte compiler and checkdoc.
+- =make install-hooks= makes git run both lint and tests before each commit, on what is staged. Skip that for one commit with =git commit --no-verify=.
+
+This setup has only been tried with Emacs 31. =make coverage= needs at least Emacs 30, although the package itself supports older versions.
+
 *** Caveats
 
 - Whisper is open-source in the sense that weights and the engine source is available. But training data or methodology is not.
