@@ -533,10 +533,28 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
                  (buffer-substring-no-properties (point-min) (point-max))))))))
 
 (defun whisper--pre-process-json-output ()
-  "Parse JSON output in current buffer and replace it in-place with text."
+  "Parse JSON output in current buffer and replace it in-place with text.
+Signal an error with the server's message if there is no transcribed text."
   (goto-char (point-min))
-  (let* ((response (json-parse-buffer))
-         (text (gethash "text" response)))
+  (let* ((response (ignore-errors (json-parse-buffer)))
+         (text (and (hash-table-p response) (gethash "text" response))))
+    (unless (stringp text)
+      (let* ((err (and (hash-table-p response) (gethash "error" response)))
+             ;; Usually {"error": {"message": "..."}}, but some servers use {"error": "..."}
+             (msg (if (hash-table-p err) (gethash "message" err) err))
+             ;; Some proxying servers nest the more specific backend error in details
+             (nested (and (hash-table-p err)
+                          (ignore-errors
+                            (gethash "message"
+                                     (gethash "error"
+                                              (gethash "response"
+                                                       (gethash "details" err))))))))
+        (error "Whisper server error: %s"
+               (cond
+                ((and (stringp msg) (stringp nested)) (format "%s: %s" msg nested))
+                ((stringp msg) msg)
+                ((= (buffer-size) 0) "empty response")
+                (t (truncate-string-to-width (string-trim (buffer-string)) 500 nil nil t))))))
     (erase-buffer)
     (insert text)))
 
