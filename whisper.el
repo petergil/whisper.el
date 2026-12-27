@@ -633,22 +633,41 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
   (whisper--setup-mode-line :hide 'transcribing)
   (message nil))
 
+(defun whisper--curl-error-message (exit-code)
+  "Return a description of the curl failure that resulted in EXIT-CODE."
+  (let ((stderr (get-buffer whisper--stderr-buffer-name)))
+    ;; Stderr is read through a separate pipe, so its output may still be pending
+    (when-let* ((proc (and stderr (get-buffer-process stderr))))
+      (accept-process-output proc 0.2))
+    (or (when stderr
+          (with-current-buffer stderr
+            (goto-char (point-min))
+            (when (re-search-forward "^curl: .+$" nil t)
+              (match-string-no-properties 0))))
+        (format "curl exited with code %d" exit-code))))
+
 (defun whisper--process-curl-request (url headers params)
   "Make curl request to URL with HEADERS and PARAMS and process response."
   (make-process
    :name "whisper-curl"
-   :command `("curl" "-s"
+   :command `("curl" "-sS"
               ,url
               ,@(mapcan (lambda (h) (list "-H" h)) headers)
               ,@(mapcan (lambda (p) (list "-F" p)) params))
    :buffer (get-buffer-create whisper--stdout-buffer-name)
    :stderr (get-buffer-create whisper--stderr-buffer-name)
    :coding 'utf-8
-   :sentinel (lambda (_process event)
+   :sentinel (lambda (process event)
                (unwind-protect
-                   (when (and (get-buffer whisper--stdout-buffer-name)
-                              (string-equal "finished\n" event))
-                     (whisper--handle-transcription-output #'whisper--pre-process-json-output))
+                   (cond
+                    ;; Status is `signal' rather than `exit' when user cancels, which isn't an error
+                    ((and (eq (process-status process) 'exit)
+                          (/= (process-exit-status process) 0))
+                     (error "Whisper request failed: %s"
+                            (whisper--curl-error-message (process-exit-status process))))
+                    ((and (get-buffer whisper--stdout-buffer-name)
+                          (string-equal "finished\n" event))
+                     (whisper--handle-transcription-output #'whisper--pre-process-json-output)))
                  (whisper--cleanup-transcription)))))
 
 (defun whisper--transcribe-via-openai ()
