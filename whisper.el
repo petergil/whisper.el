@@ -30,6 +30,7 @@
 ;;
 ;;; Code:
 
+(require 'ansi-color)
 (require 'cl-lib)
 (require 'url-parse)
 (require 'whisper-languages)
@@ -381,6 +382,7 @@ This hook will be run in the original buffer the text was just inserted."
     (error "Set a suitable value for whisper--ffmpeg-input-device"))
 
   `("ffmpeg"
+    "-loglevel" "error"
     ,@(unless whisper--ffmpeg-input-file
         (list "-f" whisper--ffmpeg-input-format))
     "-i" ,(or whisper--ffmpeg-input-file whisper--ffmpeg-input-device)
@@ -482,6 +484,17 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
         (or port 8642))
     whisper-server-port))
 
+(defun whisper--take-ffmpeg-output (process)
+  "Return the end of the output of PROCESS, and kill its buffer."
+  (let ((buffer (process-buffer process)))
+    (if (not (buffer-live-p buffer))
+        "no output"
+      (let ((output (with-current-buffer buffer (string-trim (ansi-color-filter-apply (buffer-string))))))
+        (kill-buffer buffer)
+        (cond ((string-empty-p output) "no output")
+              ((> (length output) 500) (concat "..." (substring output -500)))
+              (t output))))))
+
 (defun whisper--record-audio ()
   "Start audio recording process in the background."
   (when whisper-insert-text-at-point
@@ -498,21 +511,22 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
            :name "whisper-recording"
            :command (whisper--record-command whisper--temp-file)
            :connection-type nil
-           :buffer nil
-           :sentinel (lambda (_process event)
+           :buffer (generate-new-buffer " *whisper-ffmpeg*")
+           :sentinel (lambda (process event)
                        (whisper--setup-mode-line :hide 'recording)
-                       (cond ((or (string-equal "finished\n" event)
-                                  ;; this is would be sane
-                                  (string-equal "terminated\n" event)
-                                  ;; but this is reality
-                                  (string-equal "exited abnormally with code 255\n" event))
-                              (progn
-                                (set-file-modes whisper--temp-file #o600 'nofollow)
-                                (whisper--transcribe-audio)))
-                             ((string-match-p "exited abnormally with code [0-9]+\n" event)
-                              (if whisper--ffmpeg-input-file
-                                  (error "FFmpeg failed to convert given file")
-                                (error "FFmpeg failed to record audio")))))))))
+                       (let ((output (whisper--take-ffmpeg-output process)))
+                         (cond ((or (string-equal "finished\n" event)
+                                    ;; this is would be sane
+                                    (string-equal "terminated\n" event)
+                                    ;; but this is reality
+                                    (string-equal "exited abnormally with code 255\n" event))
+                                (progn
+                                  (set-file-modes whisper--temp-file #o600 'nofollow)
+                                  (whisper--transcribe-audio)))
+                               ((string-match-p "exited abnormally with code [0-9]+\n" event)
+                                (if whisper--ffmpeg-input-file
+                                    (error "FFmpeg failed to convert given file: %s" output)
+                                  (error "FFmpeg failed to record audio: %s" output))))))))))
 
 (defun whisper--ensure-server ()
   "Ensure the whisper server is running."

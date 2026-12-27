@@ -47,10 +47,16 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
        (delete-file whisper--temp-file))))
 
 (defun whisper-test--wait ()
-  "Wait until transcribing has ended, signaling any error from its sentinel."
+  "Wait until all processes have ended, signaling any error from their sentinels."
   ;; Emacs otherwise catches and only prints errors in sentinels
   (let ((debug-on-error t)
         (deadline (+ (float-time) 60)))
+    ;; Its sentinel kills the buffer
+    (while (and whisper--recording-process
+                (buffer-live-p (process-buffer whisper--recording-process)))
+      (when (> (float-time) deadline)
+        (error "Timed out"))
+      (accept-process-output nil 0.05))
     (while (whisper-transcribing-p)
       (when (> (float-time) deadline)
         (error "Timed out"))
@@ -241,12 +247,12 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
           (whisper--ffmpeg-input-file nil)
           (whisper-recording-timeout 300))
       (should (equal (whisper--record-command "out.wav")
-                     '("ffmpeg" "-f" "pulse" "-i" "default" "-t" "300"
+                     '("ffmpeg" "-loglevel" "error" "-f" "pulse" "-i" "default" "-t" "300"
                        "-ar" "16000" "-y" "out.wav")))
       ;; Files are not cut off
       (let ((whisper--ffmpeg-input-file "in.mp3"))
         (should (equal (whisper--record-command "out.wav")
-                       '("ffmpeg" "-i" "in.mp3" "-ar" "16000" "-y" "out.wav"))))
+                       '("ffmpeg" "-loglevel" "error" "-i" "in.mp3" "-ar" "16000" "-y" "out.wav"))))
       (let ((whisper--ffmpeg-input-device nil))
         (should-error (whisper--record-command "out.wav"))))))
 
@@ -261,6 +267,31 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
                     "-l" "whisper"
                     "--eval" "(princ whisper--temp-file)")))
     (should (equal (buffer-string) (expand-file-name "~/some-dir/emacs-whisper.wav")))))
+
+(ert-deftest whisper-test-record-error ()
+  (whisper-test--with-env
+    (dolist (case '(("echo oops >&2; exit 1" . "FFmpeg failed to record audio: oops")
+                    ;; FFmpeg uses colors
+                    ("printf '\\033[1;35m[out] \\033[0mred\\n' >&2; exit 1"
+                     . "FFmpeg failed to record audio: [out] red")
+                    ("exit 1" . "FFmpeg failed to record audio: no output")))
+      (cl-letf (((symbol-function 'whisper--record-command)
+                 (lambda (_file) (list "sh" "-c" (car case)))))
+        (with-temp-buffer
+          (should (equal (whisper-test--error (lambda () (whisper-run) (whisper-test--wait)))
+                         (cdr case))))))
+    (should-not global-mode-string)))
+
+(ert-deftest whisper-test-convert-error ()
+  (skip-unless (executable-find "ffmpeg"))
+  (whisper-test--with-env
+    (let ((file (make-temp-file "whisper-test-" nil ".mp3" "not really audio")))
+      (unwind-protect
+          (with-temp-buffer
+            (should (string-match-p
+                     "\\`FFmpeg failed to convert given file: \\(.\\|\n\\)*Invalid data"
+                     (whisper-test--error (lambda () (whisper-run file) (whisper-test--wait))))))
+        (delete-file file)))))
 
 ;;;; Output
 
