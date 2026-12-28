@@ -39,6 +39,8 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
           (whisper-language "en")
           (whisper-translate nil)
           (whisper-segment-timestamps nil)
+          (whisper-live-preview nil)
+          (whisper--live nil)
           (whisper-insert-text-at-point t)
           (whisper-return-cursor 'start)
           (whisper-before-transcription-hook '(whisper--check-buffer-read-only-p))
@@ -86,7 +88,8 @@ Return a list of the resulting text and the position of point."
 
 (defun whisper-test--serve (status body function)
   "Call FUNCTION with the URL of a server answering with STATUS and BODY.
-If STATUS is nil it never answers.  Return the requests it got, last first."
+If STATUS is nil it never answers.  BODY can also be a function that is called
+with the request and returns the body.  Return the requests it got, last first."
   (let* ((requests nil)
          (server
           (make-network-process
@@ -104,10 +107,12 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
                                 (string-to-number (match-string 1 request)))))
                  (push request requests)
                  (when status
-                   (process-send-string
-                    connection
-                    (format "HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
-                            status (string-bytes body) (encode-coding-string body 'utf-8)))
+                   (let ((body (if (functionp body) (funcall body request) body)))
+                     (process-send-string
+                      connection
+                      (format
+                       "HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                       status (string-bytes body) (encode-coding-string body 'utf-8))))
                    (delete-process connection))))))))
     (unwind-protect
         (funcall function
@@ -459,6 +464,197 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
     (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "Swedish")))
       (whisper-select-language))
     (should (equal whisper-language "sv"))))
+
+;;;; Live preview
+
+(defun whisper-test--audio (&rest parts)
+  "Return audio of PARTS, each a list of seconds and a sample value below 128."
+  (mapconcat (pcase-lambda (`(,seconds ,value))
+               (apply #'concat (make-list (round (* seconds 16000)) (unibyte-string value 0))))
+             parts ""))
+
+(defun whisper-test--segments (&rest segments)
+  "Return parsed SEGMENTS, each a list of (WORD START END) lists."
+  (cl-flet ((table (&rest plist)
+              (let ((table (make-hash-table :test #'equal)))
+                (cl-loop for (key value) on plist by #'cddr do (puthash key value table))
+                table)))
+    (vconcat (mapcar (lambda (words)
+                       (table "text" (mapconcat #'car words "")
+                              "start" (nth 1 (car words))
+                              "end" (nth 2 (car (last words)))
+                              "words" (vconcat (mapcar (pcase-lambda (`(,word ,start ,end))
+                                                         (table "word" word "start" start "end" end))
+                                                       words))))
+                     segments))))
+
+(ert-deftest whisper-test-live-audio-files ()
+  (whisper-test--with-env
+    (let ((audio (whisper-test--audio '(0.1 1) '(0.1 2))))
+      (whisper--write-audio audio whisper--temp-file)
+      (should (equal (whisper--read-audio whisper--temp-file 0) audio))
+      (should (equal (whisper--read-audio whisper--temp-file 3200) (substring audio 3200)))
+      (should (equal (whisper--read-audio whisper--temp-file 100000) ""))
+      (should (= (file-modes whisper--temp-file) #o600))
+      (write-region "something else" nil whisper--temp-file nil 'silent)
+      (should-not (whisper--read-audio whisper--temp-file 0)))
+    (should-not (whisper--read-audio "/nonexistent.wav" 0))
+    ;; As FFmpeg writes it
+    (when (executable-find "ffmpeg")
+      (let* ((whisper-live-preview t)
+             (command (cl-letf ((whisper--ffmpeg-input-format "lavfi")
+                                (whisper--ffmpeg-input-device "sine")
+                                (whisper-recording-timeout 1))
+                        (whisper--record-command whisper--temp-file))))
+        (should (zerop (apply #'call-process (car command) nil nil nil (cdr command))))
+        (should (= (length (whisper--read-audio whisper--temp-file 0)) 32000))))))
+
+(ert-deftest whisper-test-live-quietest ()
+  (let ((audio (whisper-test--audio '(1 100) '(0.1 1) '(1 100))))
+    (should (< 32000 (whisper--quietest audio 1.2) 35200))
+    (should (cl-evenp (whisper--quietest audio 1.2)))
+    ;; Not far away
+    (should (> (whisper--quietest audio 1.8) 40000))))
+
+(ert-deftest whisper-test-live-find-split ()
+  (let ((text " One two. Three t.ex. four. Five six")
+        (segments (whisper-test--segments
+                   '((" One" 0 1) (" two" 1 2) ("." 2 2.2) (" Three" 3 4) (" t" 4 4.1) ("." 4.1 4.2)
+                     ("ex" 4.2 4.3) ("." 4.3 4.4) (" four" 5 6) ("." 6 6.2))
+                   '((" Five" 7 8) (" six" 8 9)))))
+    (cl-flet ((split (seconds)
+                (pcase (whisper--find-split text segments seconds)
+                  (`(,position . ,time) (list (substring text 0 position) time)))))
+      (should (equal (split 10) '(" One two. Three t.ex. four." 6.6)))
+      ;; What was said last can still change
+      (should (equal (split 8) '(" One two." 2.6)))
+      (should-not (split 4))))
+  ;; No sentence has ended
+  (should-not (whisper--find-split "One two" (whisper-test--segments '(("One" 1 2) (" two" 2 3))) 10))
+  ;; Without spaces, and with segments only
+  (let ((segments (whisper-test--segments '(("一二。" 0 3)) '(("三四" 4 6)))))
+    (mapc (lambda (segment) (remhash "words" segment)) segments)
+    (should (equal (whisper--find-split "一二。三四" segments 10) '(3 . 3.5)))))
+
+(ert-deftest whisper-test-live-join ()
+  (pcase-dolist (`(,a ,b ,joined) '(("" "a" "a") ("a." "B" "a. B") ("a." " B" "a. B")
+                                    ("一。" "二" "一。二") ("a." "" "a.")))
+    (should (equal (whisper--join a b) joined))))
+
+(defun whisper-test--live (audio responses function)
+  "Pretend to record AUDIO with a live preview.
+RESPONSES are bodies to answer requests with, the last of which is repeated.
+Call FUNCTION while recording, in the buffer, then stop recording and wait.
+Return a list of the resulting text and the requests, first first."
+  (let* ((source (make-temp-file "whisper-test-source"))
+         (whisper-live-preview t)
+         (whisper-live-preview-interval 0)
+         text requests)
+    (unwind-protect
+        (cl-letf (((symbol-function 'whisper--record-command)
+                   (lambda (file)
+                     (list "sh" "-c" (concat "trap 'exit 255' INT; cat \"$0\" >\"$1\"; "
+                                             "while :; do sleep 0.02; done")
+                           source file))))
+          (whisper--write-audio audio source)
+          (setq requests
+                (whisper-test--serve
+                 "200 OK"
+                 (lambda (_) (if (cdr responses) (pop responses) (car responses)))
+                 (lambda (url)
+                   (let ((whisper-openai-api-baseurl url))
+                     (with-temp-buffer
+                       (insert "[]")
+                       (goto-char 2)
+                       (whisper-run)
+                       (funcall function)
+                       (whisper-run)
+                       (whisper-test--wait)
+                       (setq text (buffer-string))
+                       (should-not (overlays-in (point-min) (point-max)))))))))
+      (delete-file source))
+    (should-not whisper--live)
+    (should-not (file-expand-wildcards
+                 (concat (file-name-sans-extension whisper--temp-file) "-live*")))
+    (list text (nreverse requests))))
+
+(defun whisper-test--preview ()
+  "Return the preview shown in the current buffer."
+  (cl-loop for overlay in (overlays-in (point-min) (point-max))
+           thereis (overlay-get overlay 'after-string)))
+
+(defun whisper-test--wait-preview (text)
+  "Wait until TEXT is shown as preview."
+  (let ((deadline (+ (float-time) 10)))
+    (while (not (equal (whisper-test--preview) text))
+      (when (> (float-time) deadline)
+        (error "Preview is %S, not %S" (whisper-test--preview) text))
+      (accept-process-output nil 0.02))))
+
+(ert-deftest whisper-test-live-preview ()
+  (whisper-test--with-env
+    (pcase-let* ((shown nil)
+                 (show (symbol-function 'whisper--live-show))
+                 (`(,text ,requests)
+                  (cl-letf (((symbol-function 'whisper--live-show)
+                             (lambda (live text)
+                               (funcall show live text)
+                               (push (substring-no-properties (whisper-test--preview)) shown))))
+                    (whisper-test--live
+                     (whisper-test--audio '(2 1))
+                     '("{\"text\":\" One\"}" "{\"error\":\"busy\"}" "{\"text\":\" One\\n two\"}")
+                     (lambda ()
+                       ;; Errors do not matter
+                       (whisper-test--wait-preview "One two")
+                       (should (equal (buffer-string) "[]")))))))
+      (should (equal (seq-uniq (nreverse shown)) '("One" "One two")))
+      (should (equal text "[ One\n two]"))
+      (should (>= (length requests) 4))
+      (should-not (cl-some (lambda (request) (string-search "verbose_json" request)) requests)))))
+
+(ert-deftest whisper-test-live-preview-split ()
+  (whisper-test--with-env
+    (let* ((whisper-live-preview-split 5)
+           (whisper-segment-timestamps t)
+           (audio (whisper-test--audio '(3 100) '(0.2 0) '(3 101)))
+           (result
+            (whisper-test--live
+             audio
+             '("{\"text\":\"One. Two\",\"segments\":[{\"text\":\"One. Two\",\"start\":0,\"end\":6,\"words\":[\
+{\"word\":\"One.\",\"start\":1,\"end\":3},{\"word\":\"Two\",\"start\":3.2,\"end\":6}]}]}"
+               "{\"text\":\"Two three\",\"segments\":[{\"text\":\"Two three\",\"start\":1,\"end\":2}]}")
+             (lambda () (whisper-test--wait-preview "One. Two three"))))
+           (text (car result)))
+      ;; The first sentence is from before the split, and not sent again
+      (should (equal text "[One. Two three]"))
+      (should (string-search (substring audio 0 96000) (car (cadr result))))
+      (dolist (request (cdr (cadr result)))
+        (should (< (length request) 120000))
+        (should (string-search (substring audio -96000) request)))
+      ;; Times are from the start of the recording
+      (should (= (get-text-property 1 'whisper-start text) 0))
+      (should (< 3 (get-text-property 1 'whisper-end text) 3.2))
+      (should (< 4 (get-text-property 6 'whisper-start text) 4.2)))))
+
+(ert-deftest whisper-test-live-preview-no-times ()
+  "Previews go on if the server cannot say when words were said."
+  (whisper-test--with-env
+    (let ((whisper-live-preview-split 1))
+      (should (equal (car (whisper-test--live
+                           (whisper-test--audio '(2 1))
+                           '("{\"error\":\"no verbose_json\"}" "{\"text\":\"One. Two\"}")
+                           (lambda () (whisper-test--wait-preview "One. Two"))))
+                     "[One. Two]")))))
+
+(ert-deftest whisper-test-live-preview-record-error ()
+  (whisper-test--with-env
+    (let ((whisper-live-preview t))
+      (cl-letf (((symbol-function 'whisper--record-command)
+                 (lambda (_file) '("sh" "-c" "sleep 0.1; exit 1"))))
+        (with-temp-buffer
+          (whisper-test--error (lambda () (whisper-run) (whisper-test--wait)))
+          (should-not whisper--live)
+          (should-not (overlays-in (point-min) (point-max))))))))
 
 ;;;; Voice commands
 

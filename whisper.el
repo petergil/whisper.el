@@ -212,6 +212,37 @@ support it: with OpenAI's own service, `whisper-1' does, but
   :type 'boolean
   :group 'whisper)
 
+(defcustom whisper-live-preview nil
+  "Whether to show a preview of the text while recording.
+What has been said so far is transcribed over and over, and shown where the
+text will be inserted.  This keeps the server busy, and costs money for each
+time if you pay for it.
+
+This has no effect when `whisper-server-mode' is nil."
+  :type 'boolean
+  :group 'whisper)
+
+(defcustom whisper-live-preview-interval 1
+  "Least number of seconds between updates of the live preview.
+They are less frequent if transcribing takes longer than this."
+  :type 'number
+  :group 'whisper)
+
+(defcustom whisper-live-preview-split 25
+  "Number of seconds after which to split recordings with a live preview.
+The split is made after the last sentence that has ended.  Text before it is
+kept as it is, and only what comes after is transcribed from then on, also when
+recording stops.  This keeps long recordings fast.
+
+If nil, recordings are never split.  Neither are they when translating, or if
+the server does not say when words or segments were said."
+  :type '(choice (const :tag "Never" nil) number)
+  :group 'whisper)
+
+(defface whisper-live-preview '((t :inherit shadow))
+  "Face for the live preview."
+  :group 'whisper)
+
 (defcustom whisper-insert-text-at-point t
   "Whether to put whisper output under point in current buffer.
 
@@ -328,6 +359,19 @@ This hook will be run in the original buffer the text was just inserted."
 (defvar whisper--transcribing-process nil)
 (defvar whisper--server-process nil)
 
+(cl-defstruct whisper--live
+  "State of the live preview of a recording."
+  (timer nil :documentation "Timer for the next update.")
+  (process nil :documentation "Process transcribing what to show next.")
+  (overlay nil :documentation "Overlay showing the text.")
+  (file nil :documentation "File for the part of the audio to transcribe.")
+  (offset 0 :documentation "Bytes of audio that TEXT is for.")
+  (text "" :documentation "Text before the last split, which is final.")
+  (no-split nil :documentation "Non-nil if the server refused to give times."))
+
+(defvar whisper--live nil
+  "The `whisper--live' of the current recording, until it is transcribed.")
+
 ;; Kill server process when Emacs exits
 (add-hook 'kill-emacs-hook
           (lambda ()
@@ -413,6 +457,8 @@ This hook will be run in the original buffer the text was just inserted."
         (list "-t" (number-to-string whisper-recording-timeout)))
     "-ac" "1"
     "-ar" "16000"
+    ;; To not get the audio only once per second
+    ,@(when whisper-live-preview '("-flush_packets" "1"))
     "-y" ,output-file))
 
 (defun whisper-command (input-file)
@@ -519,6 +565,235 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
               ((> (length output) 500) (concat "..." (substring output -500)))
               (t output))))))
 
+;; Live preview
+
+(defconst whisper--bytes-per-second 32000
+  "Size of a second of recorded audio, which is 16 bit mono at 16 kHz.")
+
+(defun whisper--read-audio (file offset)
+  "Return the audio in the WAV file FILE after OFFSET bytes of it.
+FILE may still be being written.  Return nil if it is not in the format that
+`whisper--record-command' makes."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (when (file-exists-p file)
+      (insert-file-contents-literally file nil 0 512))
+    (let ((header (buffer-string)))
+      (when (and (string-match "\\`RIFF\\(?:.\\|\n\\)\\{4\\}WAVEfmt " header)
+                 (>= (length header) 36)
+                 ;; PCM, 1 channel, 16000 Hz; and 16 bits
+                 (equal (substring header 20 28) "\1\0\1\0\200\76\0\0")
+                 (equal (substring header 34 36) "\20\0")
+                 (string-match "data\\(?:.\\|\n\\)\\{4\\}" header 36))
+        (let ((start (+ (match-end 0) offset)))
+          (erase-buffer)
+          (when (> (file-attribute-size (file-attributes file)) start)
+            (insert-file-contents-literally file nil start))
+          ;; Only whole samples
+          (buffer-substring (point-min) (- (point-max) (% (buffer-size) 2))))))))
+
+(defun whisper--write-audio (audio file)
+  "Write AUDIO, as from `whisper--read-audio', to the WAV file FILE."
+  (cl-flet ((bytes (count number)
+              (apply #'unibyte-string
+                     (cl-loop for i below count collect (logand 255 (ash number (* -8 i)))))))
+    (let ((coding-system-for-write 'no-conversion))
+      (with-file-modes #o600
+        (write-region (concat "RIFF" (bytes 4 (+ 36 (length audio))) "WAVEfmt "
+                              (bytes 4 16) (bytes 2 1) (bytes 2 1) (bytes 4 16000)
+                              (bytes 4 whisper--bytes-per-second) (bytes 2 2) (bytes 2 16)
+                              "data" (bytes 4 (length audio)) audio)
+                      nil file nil 'silent)))))
+
+(defun whisper--quietest (audio seconds)
+  "Return the byte position of the quietest part of AUDIO close to SECONDS.
+Times from the server are not exact, and could be in the middle of a word."
+  (let* ((frame 640)                    ; 20 ms
+         (middle (round (* seconds 50)))
+         (last (1- (/ (length audio) frame)))
+         best best-level)
+    (cl-loop for n from (max 0 (- middle 15)) to (min last (+ middle 15))
+             for start = (* n frame)
+             for level = (cl-loop for i from start below (+ start frame) by 2
+                                  for sample = (+ (aref audio i) (ash (aref audio (1+ i)) 8))
+                                  sum (if (> sample 32767) (- 65536 sample) sample))
+             ;; Closest to the middle, if equal
+             do (when (or (not best) (< level best-level)
+                          (and (= level best-level)
+                               (< (abs (- n middle)) (abs (- best middle)))))
+                  (setq best n
+                        best-level level)))
+    (+ (* (or best 0) frame) (/ frame 2))))
+
+(defun whisper--find-split (text segments seconds)
+  "Find the last sentence in TEXT that has certainly ended.
+SEGMENTS are from the server's response, for SECONDS of audio.  Return the
+position in TEXT after the sentence and the time between it and the next, or
+nil if there is none."
+  (let ((units (cl-loop for segment across segments
+                        for words = (gethash "words" segment)
+                        append (if (and (vectorp words) (> (length words) 0))
+                                   (append words nil)
+                                 (list segment))))
+        (case-fold-search nil)
+        (position 0)
+        best)
+    (cl-loop
+     for (unit next) on units
+     for part = (string-trim (or (gethash "word" unit) (gethash "text" unit) ""))
+     for start = (and (not (string-empty-p part))
+                      (string-match (regexp-quote part) text position))
+     ;; Not much later, which would be another place with the same word
+     do (when (and start (< (- start position) 20))
+          (setq position (+ start (length part)))
+          (when (and next
+                     (string-match-p "[.!?…。！？][]\"'”’»)]*\\'" (substring text 0 position))
+                     (string-match "[[:space:]]*\\([^[:space:]]\\)" text position)
+                     (= (match-beginning 0) position)
+                     (or (> (match-beginning 1) position)
+                         (string-match-p "[。！？]\\'" (substring text 0 position))))
+            (let ((char (aref text (match-beginning 1)))
+                  (end (gethash "end" unit))
+                  (next-start (gethash "start" next)))
+              ;; Lower case is after an abbreviation.  The last words may still
+              ;; change when more is said.
+              (when (and (= char (upcase char))
+                         (numberp end) (numberp next-start)
+                         (< 1 (/ (+ end next-start) 2.0) (- seconds 2)))
+                (setq best (cons position (/ (+ end next-start) 2.0))))))))
+    best))
+
+(defun whisper--join (before after)
+  "Return the texts BEFORE and AFTER with a space between if needed."
+  (if (and (string-match-p "[^[:space:]。！？]\\'" before)
+           (string-match-p "\\`[^[:space:]]" after))
+      (concat before " " after)
+    (concat before after)))
+
+(defun whisper--live-show (live text)
+  "Show TEXT as the preview of LIVE."
+  (let ((text (string-trim (replace-regexp-in-string "[[:space:]]+" " " text))))
+    (when (overlay-buffer (whisper--live-overlay live))
+      ;; Emacs does not scroll through overlays that do not fit in the window
+      (when (> (length text) 600)
+        (setq text (concat "…" (substring text -600))))
+      (unless (string-empty-p text)
+        (setq text (propertize text 'face 'whisper-live-preview))
+        ;; Show the cursor before the text, not after
+        (put-text-property 0 1 'cursor t text))
+      (overlay-put (whisper--live-overlay live) 'after-string text))))
+
+(defun whisper--live-schedule (live seconds)
+  "Update the preview of LIVE in SECONDS."
+  (setf (whisper--live-timer live)
+        (run-at-time (max 0 seconds) nil #'whisper--live-update live)))
+
+(defun whisper--live-update (live)
+  "Transcribe what has been said since the last split in LIVE, and show it."
+  (when (and (eq live whisper--live) (whisper-recording-p))
+    (let* ((started (float-time))
+           (audio (whisper--read-audio whisper--temp-file (whisper--live-offset live)))
+           (seconds (/ (length audio) (float whisper--bytes-per-second))))
+      (if (< seconds 1)
+          (whisper--live-schedule live 0.2)
+        (let ((split (and whisper-live-preview-split
+                          (not whisper-translate)
+                          (not (whisper--live-no-split live))
+                          (>= seconds whisper-live-preview-split))))
+          (whisper--write-audio audio (whisper--live-file live))
+          (pcase-let ((`(,url ,headers ,params)
+                       (whisper--request (whisper--live-file live)
+                                         (or split whisper-segment-timestamps))))
+            (setf (whisper--live-process live)
+                  (make-process
+                   :name "whisper-live"
+                   :command `("curl" "-s" "-m" "60" ,url
+                              ,@(mapcan (lambda (h) (list "-H" h)) headers)
+                              ,@(mapcan (lambda (p) (list "-F" p)) params))
+                   :buffer (generate-new-buffer " *whisper-live*")
+                   :connection-type 'pipe
+                   :coding 'utf-8
+                   :noquery t
+                   :sentinel
+                   (lambda (process _event)
+                     (unless (process-live-p process)
+                       (let ((response (with-current-buffer (process-buffer process)
+                                         (goto-char (point-min))
+                                         (ignore-errors (json-parse-buffer)))))
+                         (kill-buffer (process-buffer process))
+                         (when (and (eq live whisper--live) (whisper-recording-p))
+                           (unwind-protect
+                               (whisper--live-received live response (and split audio))
+                             (whisper--live-schedule
+                              live (- whisper-live-preview-interval
+                                      (- (float-time) started))))))))))))))))
+
+(defun whisper--live-received (live response audio)
+  "Show the text in RESPONSE from the server as the preview of LIVE.
+If AUDIO, which it is for, is non-nil, split it if possible."
+  (let* ((text (and (hash-table-p response) (gethash "text" response)))
+         (segments (and (stringp text) (gethash "segments" response)))
+         (split (and audio (vectorp segments)
+                     (whisper--find-split text segments
+                                          (/ (length audio)
+                                             (float whisper--bytes-per-second)))))
+         (before (whisper--live-text live)))
+    ;; Errors are otherwise ignored, as the recording is not affected
+    (if (not (stringp text))
+        (when (and audio (hash-table-p response))
+          (setf (whisper--live-no-split live) t))
+      (whisper--live-show live (whisper--join before text))
+      (when split
+        (when whisper-segment-timestamps
+          (whisper--add-timestamps text segments (whisper--live-seconds live) (cdr split)))
+        (setf (whisper--live-text live)
+              (whisper--join before (substring text 0 (car split))))
+        (cl-incf (whisper--live-offset live) (whisper--quietest audio (cdr split)))))))
+
+(defun whisper--live-seconds (live)
+  "Return the time of the last split in LIVE."
+  (/ (whisper--live-offset live) (float whisper--bytes-per-second)))
+
+(defun whisper--live-start ()
+  "Start the live preview of the current recording, if enabled."
+  (whisper--live-end)
+  (when (and whisper-live-preview whisper-server-mode (not whisper--ffmpeg-input-file))
+    (when (eq whisper-server-mode 'local)
+      (whisper--ensure-server))
+    (with-current-buffer whisper--point-buffer
+      (setq whisper--live
+            (make-whisper--live
+             :overlay (make-overlay (point) (point) nil t t)
+             :file (concat (file-name-sans-extension whisper--temp-file) "-live.wav"))))
+    (whisper--live-schedule whisper--live 0)))
+
+(defun whisper--live-stop ()
+  "Stop updating the live preview, but keep showing it.
+Return the file with the audio that remains to transcribe."
+  (let ((live whisper--live)
+        audio)
+    (when live
+      (when (whisper--live-timer live)
+        (cancel-timer (whisper--live-timer live)))
+      (when (process-live-p (whisper--live-process live))
+        (delete-process (whisper--live-process live))))
+    (if (and live
+             (> (whisper--live-offset live) 0)
+             (setq audio (whisper--read-audio whisper--temp-file (whisper--live-offset live))))
+        (progn
+          (whisper--write-audio audio (whisper--live-file live))
+          (whisper--live-file live))
+      whisper--temp-file)))
+
+(defun whisper--live-end ()
+  "Remove the live preview and everything belonging to it."
+  (when whisper--live
+    (whisper--live-stop)
+    (delete-overlay (whisper--live-overlay whisper--live))
+    (when (file-exists-p (whisper--live-file whisper--live))
+      (delete-file (whisper--live-file whisper--live)))
+    (setq whisper--live nil)))
+
 (defun whisper--record-audio ()
   "Start audio recording process in the background."
   (when (or whisper-insert-text-at-point whisper--text-function)
@@ -538,7 +813,8 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
            :buffer (generate-new-buffer " *whisper-ffmpeg*")
            :sentinel (lambda (process event)
                        (whisper--setup-mode-line :hide 'recording)
-                       (let ((output (whisper--take-ffmpeg-output process)))
+                       (let ((output (whisper--take-ffmpeg-output process))
+                             (file (whisper--live-stop)))
                          (cond ((or (string-equal "finished\n" event)
                                     ;; this is would be sane
                                     (string-equal "terminated\n" event)
@@ -546,11 +822,14 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
                                     (string-equal "exited abnormally with code 255\n" event))
                                 (progn
                                   (set-file-modes whisper--temp-file #o600 'nofollow)
-                                  (whisper--transcribe-audio)))
+                                  (let ((whisper--temp-file file))
+                                    (whisper--transcribe-audio))))
                                ((string-match-p "exited abnormally with code [0-9]+\n" event)
+                                (whisper--live-end)
                                 (if whisper--ffmpeg-input-file
                                     (error "FFmpeg failed to convert given file: %s" output)
-                                  (error "FFmpeg failed to record audio: %s" output))))))))))
+                                  (error "FFmpeg failed to record audio: %s" output))))))))
+    (whisper--live-start)))
 
 (defun whisper--ensure-server ()
   "Ensure the whisper server is running."
@@ -578,8 +857,9 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
           (error "Failed to start whisper server: %s"
                  (buffer-substring-no-properties (point-min) (point-max))))))))
 
-(defun whisper--add-timestamps (text segments)
+(defun whisper--add-timestamps (text segments offset &optional last)
   "Add the times in SEGMENTS, from a server's response, to TEXT as properties.
+OFFSET is added to them, after limiting them to LAST if that is non-nil.
 Segments that are not found in TEXT are ignored."
   (let ((position 0)
         (case-fold-search nil))
@@ -589,8 +869,12 @@ Segments that are not found in TEXT are ignored."
                    (string-match (regexp-quote part) text position))
           (setq position (match-end 0))
           (add-text-properties (match-beginning 0) position
-                               (list 'whisper-start (gethash "start" segment)
-                                     'whisper-end (gethash "end" segment))
+                               (cl-loop for (property key) in '((whisper-start "start")
+                                                                (whisper-end "end"))
+                                        for time = (gethash key segment)
+                                        when (numberp time)
+                                        append (list property
+                                                     (+ offset (if last (min last time) time))))
                                text))))
     text))
 
@@ -620,7 +904,8 @@ Signal an error with the server's message if there is no transcribed text."
     (erase-buffer)
     (let ((segments (gethash "segments" response)))
       (insert (if (vectorp segments)
-                  (whisper--add-timestamps text segments)
+                  (whisper--add-timestamps
+                   text segments (if whisper--live (whisper--live-seconds whisper--live) 0))
                 text)))))
 
 (defun whisper--pre-process-text-output ()
@@ -670,6 +955,12 @@ Signal an error with the server's message if there is no transcribed text."
 PRE-PROCESSOR is a function that will be called first thing on the raw output."
   (with-current-buffer (get-buffer whisper--stdout-buffer-name)
     (funcall pre-processor)
+    (when whisper--live
+      (let ((text (whisper--join (whisper--live-text whisper--live) (buffer-string))))
+        (erase-buffer)
+        (insert text))
+      ;; Before inserting the real text
+      (whisper--live-end))
     (when (= (buffer-size) 0)
       ;; Not an error, as this is what some models return for silence
       (message "Whisper command produced no output"))
@@ -703,6 +994,7 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
 
 (defun whisper--cleanup-transcription ()
   "Clean up after transcription is finished or killed."
+  (whisper--live-end)
   (set-marker whisper--marker nil)
   (setq whisper--point-buffer nil)
   (when (get-buffer whisper--stdout-buffer-name) (kill-buffer whisper--stdout-buffer-name))
@@ -749,6 +1041,31 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
                      (whisper--handle-transcription-output #'whisper--pre-process-json-output)))
                  (whisper--cleanup-transcription)))))
 
+(defun whisper--request (file timestamps)
+  "Return the URL, headers and parameters of a request to transcribe FILE.
+If TIMESTAMPS is non-nil, ask for the times of segments and words."
+  (if (eq whisper-server-mode 'openai)
+      (list (file-name-concat whisper-openai-api-baseurl
+                              "v1/audio/"
+                              (if whisper-translate
+                                  "translations"
+                                "transcriptions"))
+            (list (concat "Authorization: Bearer " whisper-openai-api-key)
+                  "Content-Type: multipart/form-data")
+            `(,(concat "file=@" file)
+              ,(concat "model=" whisper-openai-model)
+              ,@(when timestamps '("response_format=verbose_json"))
+              ,@(unless whisper-translate (list (concat "language=" whisper-language)))))
+    (list (file-name-concat (whisper--server-base-url) "inference")
+          (list "Content-Type: multipart/form-data")
+          (list (concat "file=@" file)
+                "temperature=0.0"
+                "temperature_inc=0.2"
+                (if timestamps
+                    "response_format=verbose_json"
+                  "response_format=json")
+                (concat "language=" whisper-language)))))
+
 (defun whisper--transcribe-via-openai ()
   "Transcribe audio using OpenAI's Whisper API."
   (unless whisper-openai-api-key
@@ -758,18 +1075,8 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
   (message "[-] Transcribing/Translating via OpenAI Whisper API")
   (whisper--setup-mode-line :show 'transcribing)
   (setq whisper--transcribing-process
-        (whisper--process-curl-request
-         (file-name-concat whisper-openai-api-baseurl
-                           "v1/audio/"
-                           (if whisper-translate
-                               "translations"
-                             "transcriptions"))
-         (list (concat "Authorization: Bearer " whisper-openai-api-key)
-               "Content-Type: multipart/form-data")
-         `(,(concat "file=@" whisper--temp-file)
-           ,(concat "model=" whisper-openai-model)
-           ,@(when whisper-segment-timestamps '("response_format=verbose_json"))
-           ,@(unless whisper-translate (list (concat "language=" whisper-language)))))))
+        (apply #'whisper--process-curl-request
+               (whisper--request whisper--temp-file whisper-segment-timestamps))))
 
 (defun whisper--transcribe-via-local-server (&optional skip-start)
   "Transcribe audio using a whisper.cpp server.
@@ -780,16 +1087,8 @@ When SKIP-START is non-nil, do not attempt to start a local server."
   (unless skip-start
     (whisper--ensure-server))
   (setq whisper--transcribing-process
-        (whisper--process-curl-request
-         (file-name-concat (whisper--server-base-url) "inference")
-         (list "Content-Type: multipart/form-data")
-         (list (concat "file=@" whisper--temp-file)
-               "temperature=0.0"
-               "temperature_inc=0.2"
-               (if whisper-segment-timestamps
-                   "response_format=verbose_json"
-                 "response_format=json")
-               (concat "language=" whisper-language)))))
+        (apply #'whisper--process-curl-request
+               (whisper--request whisper--temp-file whisper-segment-timestamps))))
 
 (defun whisper--transcribe-via-subprocess ()
   "Transcribe audio using local subprocess."
