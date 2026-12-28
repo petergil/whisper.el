@@ -15,6 +15,7 @@
 (require 'cl-lib)
 (require 'ert)
 (require 'whisper)
+(require 'whisper-voice)
 
 ;;;; Helpers
 
@@ -458,6 +459,136 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
     (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "Swedish")))
       (whisper-select-language))
     (should (equal whisper-language "sv"))))
+
+;;;; Voice commands
+
+(defvar whisper-test--ran nil
+  "What `whisper-test--command' was run with, last first.")
+
+(defun whisper-test--command ()
+  "Record the text before point."
+  (interactive)
+  (push (buffer-substring (point-min) (point)) whisper-test--ran))
+
+(defmacro whisper-test--with-voice (said &rest body)
+  "Run BODY in a selected buffer, with SAID as what is transcribed."
+  (declare (indent 1) (debug t))
+  `(whisper-test--with-env
+     (let ((whisper-server-mode nil)
+           (whisper-install-whispercpp nil)
+           (whisper-test--ran nil)
+           (whisper-voice-confirm-commands nil)
+           (whisper-voice-triggers '(("en" . "computer") ("sv" . "dator")))
+           (whisper-voice-commands
+            '(("en" ("Do it" . whisper-test--command) ("do it now" . "NOW") ("new line" . "\n"))
+              ("sv" ("ångra det" . whisper-test--command)))))
+       (cl-letf (((symbol-function 'whisper-command)
+                  (lambda (_file) (list "printf" "%s" ,said))))
+         (save-window-excursion
+           (with-temp-buffer
+             (set-window-buffer nil (current-buffer))
+             ,@body))))))
+
+(defun whisper-test--wait-voice ()
+  "Wait for transcribing and what is done directly after it."
+  (whisper-test--wait)
+  (sit-for 0.02)
+  (accept-process-output nil 0.02))
+
+(ert-deftest whisper-test-voice-run ()
+  (dolist (case '(("en" " Do it.\n" t) ("en" "do, IT!" t) ("sv" "Ångra det." t) ("auto" "ångra det" t)
+                  ("sv" "do it" nil) ("en" "please do it" nil) ("en" "..." nil)))
+    (pcase-let ((`(,language ,said ,runs) case))
+      (whisper-test--with-voice said
+        (let ((whisper-language language))
+          (setq buffer-read-only t)
+          (whisper-voice-run whisper--temp-file)
+          (whisper-test--wait-voice)
+          (should (equal (list case whisper-test--ran) (list case (and runs '("")))))
+          (should (equal (buffer-string) "")))))))
+
+(ert-deftest whisper-test-voice-asks ()
+  (dolist (answer '(t nil))
+    ;; When only close to a phrase
+    (whisper-test--with-voice "Do at."
+      (let (question)
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (prompt) (setq question prompt) answer)))
+          (whisper-voice-run whisper--temp-file)
+          (whisper-test--wait-voice)
+          (should (string-search "\"Do at.\"" question))
+          (should (eq answer (and whisper-test--ran t))))))
+    ;; When told to
+    (whisper-test--with-voice "do it"
+      (let ((whisper-voice-confirm-commands '(whisper-test--command)))
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) answer)))
+          (whisper-voice-run whisper--temp-file)
+          (whisper-test--wait-voice)
+          (should (eq answer (and whisper-test--ran t))))))))
+
+(ert-deftest whisper-test-voice-switched-buffer ()
+  (whisper-test--with-voice "do it"
+    (whisper-voice-run whisper--temp-file)
+    (set-window-buffer nil (get-buffer-create "*scratch*"))
+    (whisper-test--wait-voice)
+    (should-not whisper-test--ran))
+  ;; Text is still inserted where it belongs
+  (whisper-test--with-voice "One. Computer, do it. Two."
+    (let ((whisper-text-function #'whisper-voice-dictated))
+      (whisper-run whisper--temp-file))
+    (set-window-buffer nil (get-buffer-create "*scratch*"))
+    (whisper-test--wait-voice)
+    (should-not whisper-test--ran)
+    (should (equal (buffer-string) "One. Two."))))
+
+(ert-deftest whisper-test-voice-dictated ()
+  (whisper-test--with-voice "One. Computer, do it. Two. Computer: new line. Three."
+    (insert "[]")
+    (goto-char 2)
+    (let ((whisper-text-function #'whisper-voice-dictated))
+      (whisper-run whisper--temp-file))
+    (goto-char 1)
+    (whisper-test--wait-voice)
+    (should (equal whisper-test--ran '("[One. ")))
+    (should (equal (buffer-string) "[One. Two.\nThree.]"))
+    (should (looking-at-p "]")))
+  ;; A failing command does not lose the rest
+  (whisper-test--with-voice "One. Computer, do it. Two."
+    (cl-letf (((symbol-function 'whisper-test--command)
+               (lambda () (interactive) (user-error "Oops")))
+              (whisper-text-function #'whisper-voice-dictated))
+      (whisper-run whisper--temp-file)
+      (whisper-test--wait-voice))
+    (should (equal (buffer-string) "One. Two.")))
+  ;; With no commands, the cursor is placed as usual
+  (whisper-test--with-voice "One. Computer, new line. Two."
+    (let ((whisper-text-function #'whisper-voice-dictated))
+      (whisper-run whisper--temp-file))
+    (whisper-test--wait-voice)
+    (should (equal (buffer-string) "One.\nTwo."))
+    (should (= (point) 1))))
+
+(ert-deftest whisper-test-voice-split ()
+  (whisper-test--with-voice ""
+    (pcase-dolist (`(,text . ,pieces)
+                   '(("Just text, do it." "Just text, do it.")
+                     ("My computer is slow." "My computer is slow.")
+                     ("Microcomputer do it" "Microcomputer do it")
+                     ("Computer, do items" "Computer, do items")
+                     ("COMPUTER. Do it!" whisper-test--command)
+                     ("A computer do it now, b" "A NOW b")
+                     ("Computer do it computer do it" whisper-test--command whisper-test--command)
+                     ("Dator, ångra det" "Dator, ångra det")
+                     ("" )))
+      (should (equal (cons text (whisper-voice--split text)) (cons text pieces))))
+    (let ((whisper-voice-triggers nil))
+      (should (equal (whisper-voice--split "computer do it") '("computer do it"))))
+    (let ((whisper-language "sv"))
+      (should (equal (whisper-voice--split "Dator, Ångra det. Hej") '(whisper-test--command "Hej"))))))
+
+(ert-deftest whisper-test-voice-default-commands ()
+  (pcase-dolist (`(,_ . ,phrases) (default-value 'whisper-voice-commands))
+    (pcase-dolist (`(,_ . ,action) phrases)
+      (should (or (stringp action) (commandp action))))))
 
 ;;;; Live server
 

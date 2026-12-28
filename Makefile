@@ -9,7 +9,7 @@ test:
 
 # Not whisper-languages.el, which has no code to run
 coverage:
-	$(EMACS) -Q --batch -L . -l scripts/coverage.el whisper.el
+	$(EMACS) -Q --batch -L . -l scripts/coverage.el whisper.el whisper-voice.el
 
 lint: lint-shellcheck lint-emacs
 

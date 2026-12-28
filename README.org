@@ -87,6 +87,26 @@ Few other variables for customising workflow:
 - =whisper-quantize=: Whether to quantize the model (default =nil=). Non-nil valid values are: q4_0, q4_1, q5_0, q5_1, q8_0. For an explanation of what quantization means, [[https://github.com/natrys/whisper.el#quantize-the-model][see below]]. If it's defined, whisper.el will automatically quantize the model before using that.
 - =whisper-install-whispercpp=: By default the installation of whisper.cpp is done automatically. If you are on a platform where our automatic install fails, but you are able to do so manually at =whisper-install-directory=, you can set this to ='manual= to ensure we don't try and fail to install it automatically. Also if you are planning to not use whisper.cpp at all by overriding =whisper-command= ([[https://github.com/natrys/whisper.el#use-something-other-than-whispercpp][see below]]), you can just set this to =nil= to ensure no whisper.cpp related runtime checks and downloads will be performed.
 
+*** Voice commands
+
+=whisper-voice.el= lets you run commands by saying phrases:
+
+#+begin_src elisp
+(require 'whisper-voice)
+(global-set-key (kbd "C-c w c") #'whisper-voice-run)
+
+;; Optional: also do so while dictating
+(setq whisper-text-function #'whisper-voice-dictated)
+#+end_src
+
+=whisper-voice-run= records only a phrase, like "save buffer". If what was heard is close to one of the phrases but not the same, it asks first.
+
+While dictating, say a trigger word before the phrase: "Dear Anna. Computer, new paragraph. Thank you for the letter." Other text is inserted as usual.
+
+- =whisper-voice-commands=: The phrases for each language, and the command they run or the text they insert.
+- =whisper-voice-triggers=: The trigger word for each language, by default "computer" in English and "dator" in Swedish.
+- =whisper-voice-confirm-commands=: Commands to always ask about first.
+
 *** Note on recording quality
 
 Pulseaudio and PipeWire users who haven't further configured their =default= source may find that results are better when at least =echocancel= filter is enabled, by loading relevant module. Then you could either set that as the default source (using e.g. =pactl=) or just use that source's name in =whisper--ffmpeg-input-device=. Otherwise, the following programs/plugins could be used to improve quality of audio recording in general:
