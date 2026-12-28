@@ -646,6 +646,35 @@ If it is a function, it tells if the text can be split after its argument."
        (setq whisper--prefix nil)))
     (setq whisper--saved-file nil)))
 
+(defun whisper--recording-ended (process event old-time)
+  "Transcribe what PROCESS, which has ended with EVENT, has recorded.
+OLD-TIME is `whisper--modification-time' from before it was started."
+  (whisper--setup-mode-line :hide 'recording)
+  (let ((output (whisper--take-ffmpeg-output process))
+        (file (whisper--live-stop)))
+    (cond
+     ((not (member event '("finished\n"
+                           ;; this is would be sane
+                           "terminated\n"
+                           ;; but this is reality
+                           "exited abnormally with code 255\n"
+                           ;; or this, just after starting
+                           "interrupt\n")))
+      (whisper--cleanup-transcription)
+      (error "FFmpeg failed to %s: %s"
+             (if whisper--ffmpeg-input-file "convert given file" "record audio")
+             (if (string-prefix-p "exited" event) output (string-trim event))))
+     ((equal old-time (whisper--modification-time))
+      ;; The file is still the previous recording
+      (whisper--cleanup-transcription)
+      (message "Stopped before anything was recorded%s"
+               (if (equal output "no output") "" (concat ": " output))))
+     (t
+      (set-file-modes whisper--temp-file #o600 'nofollow)
+      (whisper--save-recording)
+      (let ((whisper--temp-file file))
+        (whisper--transcribe-audio))))))
+
 (defun whisper--record-audio ()
   "Start audio recording process in the background."
   (when (or whisper-insert-text-at-point whisper--text-function)
@@ -670,34 +699,7 @@ If it is a function, it tells if the text can be split after its argument."
              :connection-type nil
              :buffer (generate-new-buffer " *whisper-ffmpeg*")
              :sentinel (lambda (process event)
-                         (whisper--setup-mode-line :hide 'recording)
-                         (let ((output (whisper--take-ffmpeg-output process))
-                               (file (whisper--live-stop))
-                               (stopped (member event '("finished\n"
-                                                        ;; this is would be sane
-                                                        "terminated\n"
-                                                        ;; but this is reality
-                                                        "exited abnormally with code 255\n"
-                                                        ;; or this, just after starting
-                                                        "interrupt\n"))))
-                           (cond ((and stopped (equal old-time (whisper--modification-time)))
-                                  ;; The file is still the previous recording
-                                  (whisper--cleanup-transcription)
-                                  (message "Stopped before anything was recorded%s"
-                                           (if (equal output "no output") "" (concat ": " output))))
-                                 (stopped
-                                  (progn
-                                    (set-file-modes whisper--temp-file #o600 'nofollow)
-                                    (whisper--save-recording)
-                                    (let ((whisper--temp-file file))
-                                      (whisper--transcribe-audio))))
-                                 (t
-                                  (whisper--cleanup-transcription)
-                                  (unless (string-prefix-p "exited" event)
-                                    (setq output (string-trim event)))
-                                  (if whisper--ffmpeg-input-file
-                                      (error "FFmpeg failed to convert given file: %s" output)
-                                    (error "FFmpeg failed to record audio: %s" output))))))))
+                         (whisper--recording-ended process event old-time))))
       (whisper--live-start old-time))))
 
 (defun whisper--ensure-server ()
