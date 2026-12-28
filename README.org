@@ -110,6 +110,18 @@ While dictating, say a trigger word before the phrase: "Dear Anna. Computer, new
 - =whisper-voice-triggers=: The trigger word for each language, by default "computer" in English and "dator" in Swedish.
 - =whisper-voice-confirm-commands=: Commands to always ask about first.
 
+*** Transcribing meetings
+
+=scripts/whisper_meeting.py= transcribes a recording and shows who said what:
+
+#+begin_src sh
+uv run --script scripts/whisper_meeting.py meeting.mp3 --names Anna,Bo > meeting.txt
+#+end_src
+
+The text comes from an OpenAI compatible server that can give the times of words, by default [[https://lemonade-server.ai][lemonade]] on =localhost:13305=. Choose the =--model= and =--language= to use. The model matters for who gets which words: with lemonade, =cohere-transcribe2-nano-FLM= gives good times for words, and =whisper-v3-turbo-FLM= (the default) for sentences, while those of =Whisper-Large-v3-Turbo= are often half a second off. Who speaks when comes from [[https://github.com/moonshine-ai/moonshine][Moonshine Voice]], which runs in the script itself. [[https://docs.astral.sh/uv/][uv]] installs that when needed; without it, install the Python package =moonshine-voice= yourself. The first run also downloads a small model.
+
+=--names= are in the order people first speak. If different people are taken for one, try a lower =--threshold=, and if one person is taken for several, a higher one. Expect some mistakes, mostly in short remarks and when people talk at the same time.
+
 *** Note on recording quality
 
 Pulseaudio and PipeWire users who haven't further configured their =default= source may find that results are better when at least =echocancel= filter is enabled, by loading relevant module. Then you could either set that as the default source (using e.g. =pactl=) or just use that source's name in =whisper--ffmpeg-input-device=. Otherwise, the following programs/plugins could be used to improve quality of audio recording in general:
@@ -218,9 +230,9 @@ You don't necessarily have to use OpenAI service. Whisper is served by other pro
 
 *** Development
 
-- =make test= runs the tests. They need =curl=, but neither whisper.cpp nor a microphone. The one tagged =:integration= uses a live [[https://lemonade-server.ai][lemonade]] server on =localhost:13305=, and is skipped if that, the model or =espeak-ng= is missing.
+- =make test= runs the tests. They need =curl= and Python, but neither whisper.cpp nor a microphone. The one tagged =:integration= uses a live [[https://lemonade-server.ai][lemonade]] server on =localhost:13305=, and is skipped if that, the model or =espeak-ng= is missing.
 - =make coverage= shows which lines the tests do not run.
-- =make lint= checks the git hook with shellcheck, and the Emacs Lisp files with the byte compiler and checkdoc.
+- =make lint= checks the git hook with shellcheck, the Emacs Lisp files with the byte compiler and checkdoc, and the Python files with [[https://docs.astral.sh/ruff/][Ruff]].
 - =make install-hooks= makes git run both lint and tests before each commit, on what is staged. Skip that for one commit with =git commit --no-verify=.
 
 This setup has only been tried with Emacs 31. =make coverage= needs at least Emacs 30, although the package itself supports older versions.

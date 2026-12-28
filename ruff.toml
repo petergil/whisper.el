@@ -1,0 +1,9 @@
+target-version = "py310"
+line-length = 100
+
+[lint]
+# Errors, warnings, imports, likely bugs, old syntax, simplifications, and
+# Ruff's own rules
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4", "RUF"]
+# Text in other languages has characters that look like ASCII ones
+ignore = ["RUF001"]
