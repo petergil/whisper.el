@@ -191,6 +191,18 @@ with the request and returns the body.  Return the requests it got, last first."
       (should (string-prefix-p "POST /inference " request))
       (should (whisper-test--field-p "response_format" "json" request)))))
 
+(ert-deftest whisper-test-remote-translate ()
+  (whisper-test--with-env
+    (pcase-dolist (`(,whisper-translate . ,value) '((t . "true") (nil . "false")))
+      (let ((request
+             (car (whisper-test--serve
+                   "200 OK" "{\"text\":\"x\"}"
+                   (lambda (url)
+                     (let ((whisper-server-mode 'remote)
+                           (whisper-server-baseurl url))
+                       (whisper-test--transcribe)))))))
+        (should (whisper-test--field-p "translate" value request))))))
+
 (ert-deftest whisper-test-server-error ()
   (whisper-test--with-env
     (whisper-test--serve

@@ -1280,6 +1280,8 @@ If TIMESTAMPS is non-nil, ask for the times of segments and words."
                 (if timestamps
                     "response_format=verbose_json"
                   "response_format=json")
+                ;; Also when false, as a local server may have been started with it
+                (concat "translate=" (if whisper-translate "true" "false"))
                 (concat "language=" whisper-language)))))
 
 (defun whisper--transcribe-via-openai ()
