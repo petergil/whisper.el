@@ -248,11 +248,11 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
           (whisper-recording-timeout 300))
       (should (equal (whisper--record-command "out.wav")
                      '("ffmpeg" "-loglevel" "error" "-f" "pulse" "-i" "default" "-t" "300"
-                       "-ar" "16000" "-y" "out.wav")))
+                       "-ac" "1" "-ar" "16000" "-y" "out.wav")))
       ;; Files are not cut off
       (let ((whisper--ffmpeg-input-file "in.mp3"))
         (should (equal (whisper--record-command "out.wav")
-                       '("ffmpeg" "-loglevel" "error" "-i" "in.mp3" "-ar" "16000" "-y" "out.wav"))))
+                       '("ffmpeg" "-loglevel" "error" "-i" "in.mp3" "-ac" "1" "-ar" "16000" "-y" "out.wav"))))
       (let ((whisper--ffmpeg-input-device nil))
         (should-error (whisper--record-command "out.wav"))))))
 

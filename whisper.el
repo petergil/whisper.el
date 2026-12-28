@@ -388,6 +388,7 @@ This hook will be run in the original buffer the text was just inserted."
     "-i" ,(or whisper--ffmpeg-input-file whisper--ffmpeg-input-device)
     ,@(when (and (not whisper--ffmpeg-input-file) whisper-recording-timeout)
         (list "-t" (number-to-string whisper-recording-timeout)))
+    "-ac" "1"
     "-ar" "16000"
     "-y" ,output-file))
 
