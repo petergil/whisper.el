@@ -92,9 +92,15 @@ The languages are as in `whisper-voice-commands'."
 
 ;;;; Running
 
+(defun whisper-voice--name (command)
+  "Return the name of COMMAND for messages."
+  (if (symbolp command) (symbol-name command) "unnamed command"))
+
 (defun whisper-voice--describe (action)
   "Return a description of ACTION for messages."
-  (if (stringp action) (format "insert %S" action) (format "run %s" action)))
+  (if (stringp action)
+      (format "insert %S" action)
+    (format "run %s" (whisper-voice--name action))))
 
 (defun whisper-voice--act (action)
   "Run ACTION, or insert it if it is a string, in the selected window.
@@ -104,11 +110,11 @@ Return nil if the user declines."
   (cond
    ((stringp action) (whisper--insert-text action) t)
    ((and (memq action whisper-voice-confirm-commands)
-         (not (y-or-n-p (format "Run %s? " action))))
+         (not (y-or-n-p (format "Run %s? " (whisper-voice--name action)))))
     nil)
    (t
     ;; First, for messages from the command itself to stay visible
-    (message "Voice command: %s" action)
+    (message "Voice command: %s" (whisper-voice--name action))
     (setq this-command action)
     (command-execute action 'record)
     (undo-boundary)
@@ -224,31 +230,55 @@ If recording goes on, what is said next goes where point is now."
         (when whisper--live
           (move-overlay (whisper--live-overlay whisper--live) (point) (point)))))))
 
+(defun whisper-voice--strings (pieces)
+  "Return the strings in PIECES as one."
+  (apply #'concat (cl-remove-if-not #'stringp pieces)))
+
+(defun whisper-voice--go-to (marker)
+  "Go to MARKER, also if the buffer is narrowed to somewhere else."
+  (unless (<= (point-min) marker (point-max))
+    (widen))
+  (goto-char marker))
+
 (defun whisper-voice--perform (pieces marker)
   "Insert the strings and run the commands in PIECES, starting at MARKER."
   (let ((buffer (marker-buffer marker)))
     (cond
      ((not (buffer-live-p buffer))
-      (message "The buffer to insert text in is gone"))
+      (whisper--rescue (whisper-voice--strings pieces))
+      (message "The buffer to insert text in is gone.  The text is in %s"
+               whisper--rescue-buffer-name))
      ((whisper-voice--selected-p buffer)
       (save-current-buffer
         (set-buffer buffer)
-        (goto-char marker)
+        (whisper-voice--go-to marker)
         (dolist (piece pieces)
           ;; Do not lose the rest of the text
           (condition-case err
               (whisper-voice--act piece)
             ((error quit)
-             (message "Voice command %s failed: %s" piece (error-message-string err)))))
+             (if (stringp piece)
+                 (progn
+                   (whisper--rescue piece)
+                   (message "%s.  The text is in %s" (error-message-string err)
+                            whisper--rescue-buffer-name))
+               (message "Voice command %s failed: %s" (whisper-voice--name piece)
+                        (error-message-string err))))))
         (whisper-voice--performed buffer)))
      (t
       (with-current-buffer buffer
         (save-excursion
-          (goto-char marker)
-          (mapc #'whisper--insert-text (cl-remove-if-not #'stringp pieces))
-          (whisper-voice--performed buffer)))
+          (save-restriction
+            (whisper-voice--go-to marker)
+            (condition-case err
+                (whisper--insert-text (whisper-voice--strings pieces))
+              (error
+               (whisper--rescue (whisper-voice--strings pieces))
+               (message "%s.  The text is in %s" (error-message-string err)
+                        whisper--rescue-buffer-name)))
+            (whisper-voice--performed buffer))))
       (message "Did not run %s, as you have switched buffer"
-               (mapconcat #'symbol-name (cl-remove-if #'stringp pieces) ", "))))
+               (mapconcat #'whisper-voice--name (cl-remove-if #'stringp pieces) ", "))))
     (set-marker marker nil)))
 
 ;;;###autoload

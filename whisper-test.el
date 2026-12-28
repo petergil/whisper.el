@@ -483,7 +483,11 @@ with the request and returns the body.  Return the requests it got, last first."
   (let ((whisper-language "en"))
     (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "Swedish")))
       (whisper-select-language))
-    (should (equal whisper-language "sv"))))
+    (should (equal whisper-language "sv"))
+    ;; Only RET, which gives the default
+    (cl-letf (((symbol-function 'completing-read) (lambda (&rest args) (nth 6 args))))
+      (whisper-select-language))
+    (should (equal whisper-language "auto"))))
 
 ;;;; Live preview
 
@@ -953,8 +957,10 @@ Return a list of the resulting text and the requests, first first."
           (whisper--mode-line-recording-indicator "R")
           (whisper--mode-line-transcribing-indicator "T"))
       (cl-letf (((symbol-function 'whisper--record-command)
-                 (lambda (_file)
-                   (list "sh" "-c" "trap 'exit 255' INT; while :; do sleep 0.02; done")))
+                 (lambda (file)
+                   (list "sh" "-c" (concat "trap 'exit 255' INT; printf audio >\"$0\"; "
+                                           "while :; do sleep 0.02; done")
+                         file)))
                 ((symbol-function 'whisper-command) (lambda (_file) (list "sleep" "30")))
                 ((symbol-function 'yes-or-no-p) #'always))
         (with-temp-buffer
@@ -1092,6 +1098,146 @@ COMMAND is what to start it with instead of `whisper-run'.  Return the text."
         (should (> (file-attribute-size
                     (file-attributes (concat directory stamp ".wav")))
                    (length audio)))))))
+
+;;;; When something goes wrong
+
+(defun whisper-test--interrupted (during)
+  "Record \"hello\" in a buffer, calling DURING in it before stopping.
+Return the text of the buffer, if it still exists, and any error."
+  (let ((whisper-server-mode nil)
+        (whisper-install-whispercpp nil)
+        (buffer (generate-new-buffer "whisper-test")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'whisper--record-command)
+                   (lambda (file)
+                     (list "sh" "-c" (concat "trap 'exit 255' INT; printf audio >\"$0\"; "
+                                             "while :; do sleep 0.02; done")
+                           file)))
+                  ((symbol-function 'whisper-command) (lambda (_file) '("echo" "hello"))))
+          (set-file-times whisper--temp-file 0)
+          (with-current-buffer buffer
+            (insert "one\ntwo\nthree\n")
+            (goto-char 5)
+            (whisper-run))
+          (let ((deadline (+ (float-time) 5)))
+            (while (and (zerop (float-time (whisper--modification-time)))
+                        (< (float-time) deadline))
+              (sleep-for 0.02)))
+          (sleep-for 0.1)
+          (with-current-buffer buffer (funcall during))
+          (whisper-stop)
+          (let ((err (condition-case err (progn (whisper-test--wait) nil)
+                       (error (error-message-string err)))))
+            (list (and (buffer-live-p buffer)
+                       (with-current-buffer buffer (widen) (buffer-string)))
+                  err)))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
+(defun whisper-test--rescued ()
+  "Return the rescued text, if any, and forget it."
+  (when-let* ((buffer (get-buffer whisper--rescue-buffer-name)))
+    (prog1 (with-current-buffer buffer (buffer-string))
+      (kill-buffer buffer))))
+
+(ert-deftest whisper-test-rescue ()
+  (dolist (during (list #'kill-buffer
+                        (lambda () (setq buffer-read-only t))
+                        (lambda ()
+                          (setq whisper-after-transcription-hook
+                                (list (lambda () (error "Bug in hook")))))))
+    (whisper-test--with-env
+      (pcase-let ((`(,text ,err) (whisper-test--interrupted during)))
+        (should (member text '(nil "one\ntwo\nthree\n")))
+        (should (string-search "The text is in *whisper-rescued*" err))
+        (should (equal (whisper-test--rescued) "hello\n\n")))))
+  ;; Not otherwise
+  (whisper-test--with-env
+    (should (equal (whisper-test--interrupted #'ignore) '("one\nhellotwo\nthree\n" nil)))
+    (should-not (whisper-test--rescued))))
+
+(ert-deftest whisper-test-narrowed ()
+  (dolist (function '(nil whisper-voice-dictated))
+    (whisper-test--with-env
+      (let ((whisper-text-function function))
+        (should (equal (whisper-test--interrupted
+                        (lambda ()
+                          (narrow-to-region 9 14)
+                          (goto-char 11)))
+                       '("one\nhellotwo\nthree\n" nil)))))))
+
+(ert-deftest whisper-test-rescue-live-preview ()
+  "Text that was held until the end is kept if the last request fails."
+  (whisper-test--with-env
+    (let ((whisper-live-preview-split 5)
+          (whisper-insert-text-at-point nil))
+      (cl-letf (((symbol-function 'whisper--transcribe-via-openai)
+                 (lambda () (error "No connection"))))
+        (should-error
+         (whisper-test--live
+          (whisper-test--audio '(3 100) '(0.2 0) '(3 101))
+          (list (whisper-test--split-response "One." "Two.") "{\"text\":\"Two.\"}")
+          (lambda () (whisper-test--wait-preview "One. Two.")))))
+      (should-not whisper--live)
+      (should (equal (whisper-test--rescued) "One.\n\n")))))
+
+(ert-deftest whisper-test-nothing-recorded ()
+  "The previous recording is not used if there is no new one."
+  (dolist (script '("trap 'exit 255' INT; while :; do sleep 0.02; done" "sleep 30"))
+    (whisper-test--with-saving
+      (let ((whisper-server-mode nil)
+            (whisper-install-whispercpp nil)
+            (whisper-live-preview t))
+        (cl-letf (((symbol-function 'whisper--record-command)
+                   (lambda (_file) (list "sh" "-c" (concat "exec 2>&1; " script))))
+                  ((symbol-function 'whisper-command) (lambda (_file) '("echo" "old"))))
+          (with-temp-buffer
+            (setq buffer-file-name (concat directory "notes.org"))
+            (whisper-run)
+            (sleep-for 0.2)
+            (whisper-stop)
+            (whisper-test--wait)
+            (setq buffer-file-name nil)
+            (should (equal (buffer-string) ""))
+            (should-not (directory-files directory nil "wav"))
+            (should-not global-mode-string)))))))
+
+(ert-deftest whisper-test-recording-killed ()
+  (whisper-test--with-env
+    (let ((whisper-live-preview t)
+          (whisper-openai-api-baseurl "http://127.0.0.1:9/"))
+      (cl-letf (((symbol-function 'whisper--record-command) (lambda (_file) '("sleep" "30"))))
+        (with-temp-buffer
+          (whisper-run)
+          (sleep-for 0.1)
+          (signal-process whisper--recording-process 'SIGKILL)
+          (should (equal (whisper-test--error #'whisper-test--wait)
+                         "FFmpeg failed to record audio: killed"))
+          (should-not whisper--live)
+          (should-not (overlays-in (point-min) (point-max))))))))
+
+(ert-deftest whisper-test-cancel-finished ()
+  "There is no error if transcribing finishes before the question is answered."
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp nil))
+      (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("echo" "hello")))
+                ((symbol-function 'yes-or-no-p) (lambda (_prompt) (whisper-test--wait) t)))
+        (with-temp-buffer
+          (whisper-run whisper--temp-file)
+          (whisper-stop)
+          (should (equal (buffer-string) "hello")))))))
+
+(ert-deftest whisper-test-voice-rescue ()
+  (let ((command (lambda () (interactive))))
+    (with-temp-buffer
+      (whisper-voice--perform (list "one " command "two") (point-marker))
+      (should (equal (buffer-string) "one two"))
+      (setq buffer-read-only t)
+      (whisper-voice--perform (list "three" command) (point-marker))
+      (should (equal (whisper-test--rescued) "three\n\n")))
+    (whisper-voice--perform (list "four" command) (make-marker))
+    (should (equal (whisper-test--rescued) "four\n\n"))))
 
 ;;;; Transcribing files
 
