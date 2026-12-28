@@ -35,6 +35,7 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
           (whisper-openai-model "some-model")
           (whisper-language "en")
           (whisper-translate nil)
+          (whisper-segment-timestamps nil)
           (whisper-insert-text-at-point t)
           (whisper-return-cursor 'start)
           (whisper-before-transcription-hook '(whisper--check-buffer-read-only-p))
@@ -347,6 +348,33 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
                    ("" "empty response")))
     (should (equal (whisper-test--error (lambda () (whisper-test--parse json)))
                    (concat "Whisper server error: " message)))))
+
+(ert-deftest whisper-test-segment-timestamps ()
+  (whisper-test--with-env
+    (dolist (mode '(openai remote))
+      (dolist (whisper-segment-timestamps '(t nil))
+        (let* ((whisper-server-mode mode)
+               text
+               (request
+                (car (whisper-test--serve
+                      "200 OK"
+                      ;; The last segment is not in the text
+                      "{\"text\":\" One. Two.\",\"segments\":[\
+{\"text\":\" One.\",\"start\":0,\"end\":1.5},\
+{\"text\":\" Two.\",\"start\":1.5,\"end\":3.0},\
+{\"text\":\"Three\",\"start\":3.0,\"end\":4.0}]}"
+                      (lambda (url)
+                        (let ((whisper-openai-api-baseurl url)
+                              (whisper-server-baseurl url))
+                          (setq text (car (whisper-test--transcribe)))))))))
+          (should (eq whisper-segment-timestamps
+                      (and (whisper-test--field-p "response_format" "verbose_json" request) t)))
+          (should (equal text "[ One. Two.]"))
+          (should-not (get-text-property 0 'whisper-start text))
+          (should (equal (get-text-property 2 'whisper-start text) 0))
+          (should (equal (get-text-property 2 'whisper-end text) 1.5))
+          (should (equal (get-text-property 7 'whisper-start text) 1.5))
+          (should (equal (get-text-property 7 'whisper-end text) 3.0)))))))
 
 (ert-deftest whisper-test-cursor-and-hooks ()
   (whisper-test--with-env

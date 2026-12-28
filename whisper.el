@@ -201,6 +201,17 @@ Required when using openai server mode."
   :type 'string
   :group 'whisper)
 
+(defcustom whisper-segment-timestamps nil
+  "Whether to ask the server for the time of each segment of the text.
+The text then has the text properties `whisper-start' and `whisper-end',
+in seconds from the start of the audio.  Hooks can use these too.
+
+This has no effect when `whisper-server-mode' is nil.  Not all models
+support it: with OpenAI's own service, `whisper-1' does, but
+`gpt-4o-transcribe' does not."
+  :type 'boolean
+  :group 'whisper)
+
 (defcustom whisper-insert-text-at-point t
   "Whether to put whisper output under point in current buffer.
 
@@ -555,6 +566,22 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
           (error "Failed to start whisper server: %s"
                  (buffer-substring-no-properties (point-min) (point-max))))))))
 
+(defun whisper--add-timestamps (text segments)
+  "Add the times in SEGMENTS, from a server's response, to TEXT as properties.
+Segments that are not found in TEXT are ignored."
+  (let ((position 0)
+        (case-fold-search nil))
+    (seq-doseq (segment segments)
+      (let ((part (string-trim (gethash "text" segment ""))))
+        (when (and (not (string-empty-p part))
+                   (string-match (regexp-quote part) text position))
+          (setq position (match-end 0))
+          (add-text-properties (match-beginning 0) position
+                               (list 'whisper-start (gethash "start" segment)
+                                     'whisper-end (gethash "end" segment))
+                               text))))
+    text))
+
 (defun whisper--pre-process-json-output ()
   "Parse JSON output in current buffer and replace it in-place with text.
 Signal an error with the server's message if there is no transcribed text."
@@ -579,7 +606,10 @@ Signal an error with the server's message if there is no transcribed text."
                 ((= (buffer-size) 0) "empty response")
                 (t (truncate-string-to-width (string-trim (buffer-string)) 500 nil nil t))))))
     (erase-buffer)
-    (insert text)))
+    (let ((segments (gethash "segments" response)))
+      (insert (if (vectorp segments)
+                  (whisper--add-timestamps text segments)
+                text)))))
 
 (defun whisper--pre-process-text-output ()
   "Trim whitespace from output in current buffer."
@@ -716,6 +746,7 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
                "Content-Type: multipart/form-data")
          `(,(concat "file=@" whisper--temp-file)
            ,(concat "model=" whisper-openai-model)
+           ,@(when whisper-segment-timestamps '("response_format=verbose_json"))
            ,@(unless whisper-translate (list (concat "language=" whisper-language)))))))
 
 (defun whisper--transcribe-via-local-server (&optional skip-start)
@@ -733,7 +764,9 @@ When SKIP-START is non-nil, do not attempt to start a local server."
          (list (concat "file=@" whisper--temp-file)
                "temperature=0.0"
                "temperature_inc=0.2"
-               "response_format=json"
+               (if whisper-segment-timestamps
+                   "response_format=verbose_json"
+                 "response_format=json")
                (concat "language=" whisper-language)))))
 
 (defun whisper--transcribe-via-subprocess ()
