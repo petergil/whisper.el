@@ -124,6 +124,14 @@ With =--format srt= or =--format vtt=, it makes subtitles instead. Their times a
 
 With =--no-speakers=, it does not find out who speaks, for example for subtitles of a video with one person.
 
+To do this from Emacs, use =M-x whisper-transcribe-file= from =whisper-transcribe.el=. It asks for a file and a format, runs the script in the background, and saves the result next to the recording. With a prefix argument, it does not find out who speaks. =M-x whisper-transcribe-cancel= cancels.
+
+#+begin_src elisp
+(autoload 'whisper-transcribe-file "whisper-transcribe" nil t)
+#+end_src
+
+It uses =whisper-language=, but its own setting for which model to use for each language, =whisper-transcribe-models=. More arguments for the script can be set in =whisper-transcribe-arguments=.
+
 =--names= are in the order people first speak. If different people are taken for one, try a lower =--threshold=, and if one person is taken for several, a higher one. Expect some mistakes, mostly in short remarks and when people talk at the same time.
 
 *** Note on recording quality

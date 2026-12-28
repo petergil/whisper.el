@@ -16,7 +16,8 @@ test-python:
 
 # Not whisper-languages.el, which has no code to run
 coverage:
-	$(EMACS) -Q --batch -L . -l scripts/coverage.el whisper.el whisper-voice.el
+	$(EMACS) -Q --batch -L . -l scripts/coverage.el whisper.el whisper-voice.el \
+		whisper-transcribe.el
 
 lint: lint-shellcheck lint-emacs lint-python
 

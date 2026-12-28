@@ -16,6 +16,7 @@
 (require 'ert)
 (require 'whisper)
 (require 'whisper-voice)
+(require 'whisper-transcribe)
 
 ;;;; Helpers
 
@@ -916,6 +917,130 @@ Return a list of the resulting text and the requests, first first."
   (pcase-dolist (`(,_ . ,phrases) (default-value 'whisper-voice-commands))
     (pcase-dolist (`(,_ . ,action) phrases)
       (should (or (stringp action) (commandp action))))))
+
+;;;; Transcribing files
+
+(defmacro whisper-test--with-transcribe (script &rest body)
+  "Run BODY with `recording' as a file, and the shell SCRIPT to transcribe it."
+  (declare (indent 1) (debug t))
+  `(whisper-test--with-env
+     (let* ((directory (file-name-as-directory (make-temp-file "whisper-test-" t)))
+            (recording (concat directory "a recording.mp3"))
+            (whisper-transcribe-script (concat directory "script"))
+            (whisper-transcribe-command '("sh"))
+            (whisper-transcribe-arguments nil)
+            (whisper-transcribe--processes nil)
+            (messages nil))
+       (write-region "" nil recording nil 'silent)
+       (write-region ,script nil whisper-transcribe-script nil 'silent)
+       (unwind-protect
+           (cl-letf (((symbol-function 'message)
+                      (lambda (format &rest args)
+                        (when format (push (apply #'format format args) messages)))))
+             (save-window-excursion ,@body))
+         (dolist (buffer (buffer-list))
+           (when (string-prefix-p directory (or (buffer-file-name buffer) ""))
+             (kill-buffer buffer)))
+         (delete-directory directory t)))))
+
+(defun whisper-test--wait-transcribe ()
+  "Wait for all files to be transcribed."
+  (let ((deadline (+ (float-time) 10)))
+    (while whisper-transcribe--processes
+      (when (> (float-time) deadline)
+        (error "Timed out"))
+      (accept-process-output nil 0.02)))
+  (should-not (memq 'whisper-transcribe--mode-line global-mode-string))
+  (should-not (cl-some (lambda (buffer)
+                         (string-prefix-p " *whisper-transcribe" (buffer-name buffer)))
+                       (buffer-list))))
+
+(defun whisper-test--contents (file)
+  "Return the contents of FILE."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (buffer-string)))
+
+(ert-deftest whisper-test-transcribe-file ()
+  (whisper-test--with-transcribe "echo \"$WHISPER_API_KEY åäö\"; printf '%s\\n' \"$@\""
+    (let ((whisper-openai-api-baseurl "http://x/")
+          (whisper-transcribe-models '(("en" . "m1") (t . "m2")))
+          (whisper-transcribe-arguments '("--threshold" "0.5")))
+      (whisper-transcribe-file recording "srt")
+      (should (memq 'whisper-transcribe--mode-line global-mode-string))
+      (whisper-test--wait-transcribe)
+      (let ((output (concat directory "a recording.srt")))
+        (should (equal (split-string (whisper-test--contents output) "\n" t)
+                       (list "secret åäö" "--language" "en" "--model" "m1" "--format" "srt"
+                             "--url" "http://x/" "--threshold" "0.5" "--" recording)))
+        (should (get-buffer-window (find-buffer-visiting output))))
+      ;; Without speakers, and with another language and kind of server
+      (let ((whisper-language "sv")
+            (whisper-server-mode nil))
+        (whisper-transcribe-file recording "text" t)
+        (whisper-test--wait-transcribe))
+      (let ((lines (split-string (whisper-test--contents (concat directory "a recording.txt"))
+                                 "\n" t)))
+        (should (member "m2" lines))
+        (should (member "--no-speakers" lines))
+        (should-not (member "--url" lines))))))
+
+(ert-deftest whisper-test-transcribe-overwrite ()
+  (whisper-test--with-transcribe "sleep 0.2; echo new"
+    (let ((output (concat directory "a recording.txt")))
+      (write-region "old" nil output nil 'silent)
+      (cl-letf (((symbol-function 'y-or-n-p) #'ignore))
+        (should-error (whisper-transcribe-file recording "text")))
+      (should-not whisper-transcribe--processes)
+      (cl-letf (((symbol-function 'y-or-n-p) #'always))
+        (whisper-transcribe-file recording "text")
+        (whisper-test--wait-transcribe)
+        (should (equal (whisper-test--contents output) "new\n"))
+        ;; Changed after the question
+        (whisper-transcribe-file recording "text")
+        (write-region "edited" nil output nil 'silent)
+        (whisper-test--wait-transcribe))
+      (should (equal (whisper-test--contents output) "edited"))
+      (should (equal (whisper-test--contents (concat directory "a recording-1.txt")) "new\n")))))
+
+(ert-deftest whisper-test-transcribe-errors ()
+  (whisper-test--with-transcribe "echo 'Found 2 speakers' >&2; echo Oops >&2; exit 1"
+    (whisper-transcribe-file recording "text")
+    (whisper-test--wait-transcribe)
+    (should (equal (car messages) "Could not transcribe a recording.mp3: Oops"))
+    (should-not (file-exists-p (concat directory "a recording.txt")))
+    ;; Parts of it
+    (write-region "echo text; echo Oops >&2; exit 1" nil whisper-transcribe-script nil 'silent)
+    (whisper-transcribe-file recording "text")
+    (whisper-test--wait-transcribe)
+    (should (string-match-p "a recording.txt, but it is not complete: Oops" (car messages)))
+    (should (equal (whisper-test--contents (concat directory "a recording.txt")) "text\n"))
+    (should-error (whisper-transcribe-file (concat directory "a recording.txt") "text"))
+    (should-error (whisper-transcribe-file (concat directory "nothing.mp3") "text"))))
+
+(ert-deftest whisper-test-transcribe-progress-and-cancel ()
+  (whisper-test--with-transcribe
+      ;; With a child process, as with uv
+      "echo 'Transcribing 0:01:00 of 0:04:00' >&2; sh -c 'echo $$ >\"$0.pid\"; exec sleep 30' \"$0\""
+    (whisper-transcribe-file recording "text")
+    (let ((deadline (+ (float-time) 5))
+          (pid-file (concat whisper-transcribe-script ".pid")))
+      (while (and (not (and (equal (whisper-transcribe--progress) " [a recording.mp3 25%%]")
+                            (file-exists-p pid-file)
+                            (> (file-attribute-size (file-attributes pid-file)) 0)))
+                  (< (float-time) deadline))
+        (accept-process-output nil 0.02))
+      (should (equal (whisper-transcribe--progress) " [a recording.mp3 25%%]"))
+      (let ((pid (string-to-number (whisper-test--contents pid-file))))
+        (should (process-attributes pid))
+        (whisper-transcribe-cancel)
+        (whisper-test--wait-transcribe)
+        (while (and (process-attributes pid) (< (float-time) deadline))
+          (sleep-for 0.02))
+        (should-not (process-attributes pid))))
+    (should (equal (car messages) "Canceled transcribing a recording.mp3"))
+    (should-not (file-exists-p (concat directory "a recording.txt")))
+    (should-error (whisper-transcribe-cancel))))
 
 ;;;; Live server
 
