@@ -128,19 +128,34 @@ PROCESS is the pipe that they come through."
               (message "There is no speech in %s" input)
             (message "Could not transcribe %s: %s" input (whisper-transcribe--error stderr))))
          (t
-          ;; Not what was confirmed, if someone else has written it since
-          (unless (equal (process-get process 'old-time)
-                         (file-attribute-modification-time (file-attributes output)))
+          ;; Not what was confirmed, if someone else has written it since, or
+          ;; is about to
+          (when (or (not (equal (process-get process 'old-time)
+                                (file-attribute-modification-time (file-attributes output))))
+                    (when-let* ((buffer (find-buffer-visiting output)))
+                      (buffer-modified-p buffer)))
             (setq output (whisper-transcribe--unused-name output)))
-          (with-current-buffer stdout
-            (let ((coding-system-for-write 'utf-8-unix))
-              (write-region nil nil output nil 'silent)))
+          (condition-case err
+              (with-current-buffer stdout
+                (let ((coding-system-for-write 'utf-8-unix))
+                  (write-region nil nil output nil 'silent)))
+            (error
+             (with-current-buffer stdout
+               (rename-buffer (generate-new-buffer-name "*whisper-transcript*"))
+               (setq stdout nil)
+               (display-buffer (current-buffer))
+               (error "%s.  The transcript is in %s" (error-message-string err) (buffer-name)))))
+          ;; Without asking whether to read it again, if it is already open
+          (when-let* ((buffer (find-buffer-visiting output)))
+            (with-current-buffer buffer
+              (revert-buffer t t t)))
           (display-buffer (find-file-noselect output))
           (if ok
               (message "Saved %s" (abbreviate-file-name output))
             (message "Saved %s, but it is not complete: %s"
                      (abbreviate-file-name output) (whisper-transcribe--error stderr)))))
-      (kill-buffer stdout)
+      (when stdout
+        (kill-buffer stdout))
       (kill-buffer stderr))))
 
 (defun whisper-transcribe--error (buffer)
@@ -203,6 +218,9 @@ model to use.  Use `whisper-transcribe-cancel' to cancel."
             process-environment)))
     (when (equal output file)
       (user-error "This is not a recording"))
+    (unless (file-writable-p output)
+      (user-error "Cannot write %s, copy the recording somewhere else first"
+                  (abbreviate-file-name output)))
     (when (and (file-exists-p output)
                (not (y-or-n-p (format "%s exists.  Overwrite it? "
                                       (abbreviate-file-name output)))))

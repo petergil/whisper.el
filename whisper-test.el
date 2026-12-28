@@ -1324,6 +1324,48 @@ Return the text of the buffer, if it still exists, and any error."
       (should (equal (whisper-test--contents output) "edited"))
       (should (equal (whisper-test--contents (concat directory "a recording-1.txt")) "new\n")))))
 
+(ert-deftest whisper-test-transcribe-again ()
+  (whisper-test--with-transcribe "sleep 0.1; echo $$"
+    (let ((output (concat directory "a recording.txt"))
+          asked)
+      (cl-flet ((answer (prompt &rest _) (push prompt asked) t))
+        (cl-letf (((symbol-function 'y-or-n-p) #'answer)
+                  ((symbol-function 'yes-or-no-p) #'answer))
+          (whisper-transcribe-file recording "text")
+          (whisper-test--wait-transcribe)
+          (whisper-transcribe-file recording "text")
+          (whisper-test--wait-transcribe)
+          ;; Only whether to overwrite it, and the buffer is updated
+          (should (= (length asked) 1))
+          (with-current-buffer (find-buffer-visiting output)
+            (should (equal (buffer-string) (whisper-test--contents output)))
+            ;; Changes that are not saved are kept
+            (insert "edited")
+            (whisper-transcribe-file recording "text")
+            (whisper-test--wait-transcribe)
+            (should (string-prefix-p "edited" (buffer-string)))
+            (should (file-exists-p (concat directory "a recording-1.txt")))
+            (set-buffer-modified-p nil)))))))
+
+(ert-deftest whisper-test-transcribe-not-writable ()
+  (skip-unless (/= (user-uid) 0))
+  (whisper-test--with-transcribe "sleep 0.2; echo text"
+    (unwind-protect
+        (progn
+          (whisper-transcribe-file recording "text")
+          (set-file-modes directory #o500)
+          ;; Changed too late to refuse, so the text is kept in a buffer
+          (let ((debug-on-error t))
+            (should (string-search "The transcript is in *whisper-transcript*"
+                                   (whisper-test--error #'whisper-test--wait-transcribe))))
+          (with-current-buffer "*whisper-transcript*"
+            (should (equal (buffer-string) "text\n"))
+            (kill-buffer))
+          (should (string-search "Cannot write"
+                                 (whisper-test--error
+                                  (lambda () (whisper-transcribe-file recording "text"))))))
+      (set-file-modes directory #o700))))
+
 (ert-deftest whisper-test-transcribe-errors ()
   (whisper-test--with-transcribe "echo 'Found 2 speakers' >&2; echo Oops >&2; exit 1"
     (whisper-transcribe-file recording "text")

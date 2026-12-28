@@ -1,10 +1,14 @@
 """Tests for whisper_meeting.py.  Run with "make test"."""
 
 import array
+import contextlib
+import http.client
 import io
 import unittest
 import wave
+from unittest import mock
 
+import whisper_meeting
 from whisper_meeting import (
     Line,
     Unit,
@@ -115,6 +119,29 @@ class Tests(unittest.TestCase):
             (9, 9, 1),
         ):
             self.assertEqual(speaker_in(lines, start, end), speaker, (start, end))
+
+    def test_units_without_times(self):
+        for item in ({"text": "a"}, {"text": "a", "start": None, "end": 1}):
+            self.assertEqual(units({"text": "a b", "segments": [item]}, 3, 5), [Unit(3, 5, "a b")])
+
+    def test_connection_cut(self):
+        good = io.BytesIO(b'{"text": "Good."}')
+        errors = io.StringIO()
+        with (
+            mock.patch("sys.argv", ["x", "file", "--no-speakers"]),
+            mock.patch.object(
+                whisper_meeting, "read_audio", return_value=array.array("h", bytes(2 * 16000 * 40))
+            ),
+            mock.patch("urllib.request.urlopen") as urlopen,
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(errors),
+        ):
+            urlopen.return_value.__enter__.side_effect = [good, http.client.IncompleteRead(b"")]
+            with self.assertRaises(SystemExit):
+                whisper_meeting.main()
+        self.assertIn("Good.", output.getvalue())
+        self.assertIn("!: Could not transcribe", output.getvalue())
+        self.assertIn("IncompleteRead", errors.getvalue())
 
     def test_assign(self):
         def turns(said, lines):

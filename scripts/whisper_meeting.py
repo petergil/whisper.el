@@ -16,6 +16,8 @@ a small model for the latter.
 import argparse
 import array
 import bisect
+import ctypes
+import http.client
 import io
 import json
 import os
@@ -75,7 +77,7 @@ def read_audio(path):
 def find_speakers(samples, threshold):
     """Return a list of Line for SAMPLES, with speakers numbered from 0."""
     try:
-        from moonshine_voice import download, moonshine_api, transcriber
+        from moonshine_voice import download, errors, moonshine_api, transcriber
     except ImportError:
         sys.exit("This needs the Python package moonshine-voice, see the README")
     # Its text is not used, so the smallest model will do
@@ -93,16 +95,28 @@ def find_speakers(samples, threshold):
         },
     )
     try:
-        transcript = engine.transcribe_without_streaming(
-            [sample / 32768 for sample in samples], RATE
+        # As engine.transcribe_without_streaming, but that takes gigabytes for
+        # long recordings, by making Python objects of all samples
+        audio = array.array("f", (sample / 32768 for sample in samples))
+        result = ctypes.POINTER(moonshine_api.TranscriptC)()
+        errors.check_error(
+            engine._lib.moonshine_transcribe_without_streaming(
+                engine._handle,
+                (ctypes.c_float * len(audio)).from_buffer(audio),
+                len(audio),
+                RATE,
+                0,
+                ctypes.byref(result),
+            )
         )
+        lines = result.contents.lines[: result.contents.line_count] if result else []
+        return [
+            Line(line.start_time, line.start_time + line.duration, line.speaker_index)
+            for line in lines
+            if line.has_speaker_id
+        ]
     finally:
         engine.close()
-    return [
-        Line(line.start_time, line.start_time + line.duration, line.speaker_index)
-        for line in transcript.lines
-        if line.has_speaker_id
-    ]
 
 
 def split_times(lines, duration, longest):
@@ -192,7 +206,10 @@ def transcribe(samples, args):
             result = json.load(response)
     except urllib.error.HTTPError as error:
         raise OSError(f"{error}: {error.read(500).decode(errors='replace')}") from error
-    if not isinstance(result.get("text"), str):
+    except http.client.HTTPException as error:
+        # Not an OSError, as when the connection is cut
+        raise OSError(f"bad response: {error!r}") from error
+    if not isinstance(result, dict) or not isinstance(result.get("text"), str):
         raise OSError(f"no text in the response: {str(result)[:500]}")
     return result
 
@@ -210,6 +227,8 @@ def units(response, start, end):
     timed = timed or response.get("words") or []
     found, position = [], 0
     for item in timed:
+        if not all(isinstance(item.get(key), (int, float)) for key in ("start", "end")):
+            continue
         word = (item.get("word") or item.get("text") or "").strip()
         at = text.find(word, position) if word else -1
         # Not much later, which would be another place with the same word
