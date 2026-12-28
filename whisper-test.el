@@ -131,9 +131,10 @@ with the request and returns the body.  Return the requests it got, last first."
 (ert-deftest whisper-test-openai ()
   (whisper-test--with-env
     (let* (result
+           mode-line
            (requests
             (whisper-test--serve
-             "200 OK" "{\"text\":\"blåbär\"}"
+             "200 OK" (lambda (_) (setq mode-line global-mode-string) "{\"text\":\"blåbär\"}")
              (lambda (url)
                (let ((whisper-openai-api-baseurl url))
                  (setq result (whisper-test--transcribe))))))
@@ -145,7 +146,9 @@ with the request and returns the body.  Return the requests it got, last first."
       (should (string-search "not really audio" request))
       (should (whisper-test--field-p "model" "some-model" request))
       (should (whisper-test--field-p "language" "en" request))
+      (should mode-line)
       ;; Cleaned up
+      (should-not whisper--session)
       (should-not (get-buffer whisper--stdout-buffer-name))
       (should-not (get-buffer whisper--stderr-buffer-name))
       (should-not global-mode-string))))
@@ -232,6 +235,113 @@ with the request and returns the body.  Return the requests it got, last first."
 
 ;;;; Transcribing with a command
 
+(ert-deftest whisper-test-local-server ()
+  :tags '(:slow)
+  (whisper-test--with-env
+    (let* ((directory (file-name-as-directory (make-temp-file "whisper-test-" t)))
+           (program (concat directory "build/bin/whisper-server"))
+           (whisper--install-path directory)
+           (whisper-install-directory directory)
+           (whisper-install-whispercpp nil)
+           (whisper-server-mode 'local)
+           (whisper--server-process nil)
+           (whisper-model "base")
+           (whisper-quantize nil)
+           (whisper-translate t)
+           (whisper-use-threads 3)
+           (wait (symbol-function 'sleep-for)))
+      (unwind-protect
+          ;; It gives the server a second to start
+          (cl-letf (((symbol-function 'sleep-for)
+                     (lambda (seconds &rest _) (funcall wait (min seconds 0.3)))))
+            (should (string-search "Couldn't find whisper-server"
+                                   (whisper-test--error #'whisper-test--transcribe)))
+            (make-directory (file-name-directory program) t)
+            (write-region "#!/bin/sh\necho 'Bad model' >&2; exit 1\n" nil program nil 'silent)
+            (set-file-modes program #o700)
+            (should (string-search "Failed to start whisper server: Bad model"
+                                   (whisper-test--error #'whisper-test--transcribe)))
+            (should-not global-mode-string)
+            (write-region "#!/bin/sh\necho \"$@\" >>\"$0.log\"; exec sleep 30\n"
+                          nil program nil 'silent)
+            (whisper-test--serve
+             "200 OK" "{\"text\":\"hello\"}"
+             (lambda (url)
+               (let ((whisper-server-baseurl url))
+                 (should (equal (car (whisper-test--transcribe)) "[hello]"))
+                 ;; It is only started once
+                 (should (equal (car (whisper-test--transcribe)) "[hello]"))
+                 (should (equal (whisper-test--contents (concat program ".log"))
+                                (format "--host 127.0.0.1 --port %s --model %s --language en \
+--no-timestamps --translate --threads 3\n"
+                                        (whisper--server-port) (whisper--model-file nil))))))))
+        (when whisper--server-process
+          (delete-process whisper--server-process))
+        (dolist (name '("*whisper-server*" "*whisper-server-error*"))
+          (when-let* ((buffer (get-buffer name)))
+            (let ((kill-buffer-query-functions nil))
+              (kill-buffer buffer))))
+        (delete-directory directory t)))))
+
+(ert-deftest whisper-test-remote-needs-no-server ()
+  (whisper-test--with-env
+    (cl-letf (((symbol-function 'whisper--ensure-server) (lambda () (error "Started")))
+              (whisper-server-mode 'remote))
+      (whisper-test--serve
+       "200 OK" "{\"text\":\"hello\"}"
+       (lambda (url)
+         (let ((whisper-server-baseurl url))
+           (should (equal (car (whisper-test--transcribe)) "[hello]"))))))))
+
+(ert-deftest whisper-test-using-whispercpp ()
+  (pcase-dolist (`(,command ,expected)
+                 '(("/w/build/bin/whisper-cli" t) ("main.exe" t) ("whisper-cpp" t)
+                   ("/usr/bin/python" nil) ("/bin/domain" nil) ("/w/main/other" nil)))
+    (cl-letf (((symbol-function 'whisper-command) (lambda (_file) (list command "x"))))
+      (should (equal (list command (and (whisper--using-whispercpp-p) t))
+                     (list command expected))))))
+
+(ert-deftest whisper-test-find-whispercpp ()
+  (let ((whisper--install-path "/w"))
+    (cl-letf (((symbol-function 'file-exists-p) #'ignore))
+      (should (equal (whisper--find-whispercpp-main) "/w/build/bin/whisper-cli"))
+      (let ((system-type 'windows-nt))
+        (should (string-suffix-p "/build/bin/whisper-cli.exe" (whisper--find-whispercpp-main)))
+        (should (string-suffix-p "/build/bin/whisper-server.exe"
+                                 (whisper--find-whispercpp-server)))))
+    ;; Where older versions have it
+    (cl-letf (((symbol-function 'file-exists-p) (lambda (file) (equal file "/w/main"))))
+      (should (equal (whisper--find-whispercpp-main) "/w/main")))))
+
+(ert-deftest whisper-test-run-checks-model ()
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp t)
+          (whisper-model "base.en")
+          (whisper-language "sv")
+          installed)
+      (cl-letf (((symbol-function 'whisper--check-install-and-run)
+                 (lambda (&rest _) (setq installed t))))
+        (with-temp-buffer
+          (should (string-search "generic model" (whisper-test--error #'whisper-run)))
+          (should-not installed)
+          (setq whisper-language "en")
+          (whisper-run)
+          (should installed))))))
+
+(ert-deftest whisper-test-run-interrupts-installation ()
+  (whisper-test--with-env
+    (let ((whisper--compilation-buffer (generate-new-buffer "whisper-test")))
+      (unwind-protect
+          (let ((process (start-process "whisper-test" whisper--compilation-buffer "sleep" "30"))
+                (deadline (+ (float-time) 5)))
+            (whisper-run)
+            (while (and (process-live-p process) (< (float-time) deadline))
+              (accept-process-output nil 0.02))
+            (should-not (process-live-p process))
+            (should-not (whisper-recording-p)))
+        (kill-buffer whisper--compilation-buffer)))))
+
 (ert-deftest whisper-test-subprocess ()
   (whisper-test--with-env
     (let ((whisper-server-mode nil)
@@ -260,6 +370,27 @@ with the request and returns the body.  Return the requests it got, last first."
         (should-not (get-buffer whisper--stderr-buffer-name))
         (should-not global-mode-string)))))
 
+(ert-deftest whisper-test-progress ()
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp nil)
+          (whisper--progress-level "0")
+          (deadline (+ (float-time) 10)))
+      (cl-letf (((symbol-function 'whisper--using-whispercpp-p) #'always)
+                ((symbol-function 'whisper-command)
+                 (lambda (_file)
+                   (list "sh" "-c" "echo 'whisper_print_progress_callback: progress =  45%' >&2; \
+sleep 0.2; echo hello"))))
+        (with-temp-buffer
+          (whisper-run whisper--temp-file)
+          (while (and (equal whisper--progress-level "0") (< (float-time) deadline))
+            (accept-process-output nil 0.02))
+          (should (equal whisper--progress-level "45"))
+          (whisper-test--wait)
+          (should (equal (buffer-string) "hello"))
+          ;; For the next time
+          (should (equal whisper--progress-level "0")))))))
+
 (ert-deftest whisper-test-stderr-still-open ()
   "There is no question about killing the buffer for messages."
   (whisper-test--with-env
@@ -267,7 +398,8 @@ with the request and returns the body.  Return the requests it got, last first."
           (whisper-install-whispercpp nil)
           asked)
       (cl-letf (((symbol-function 'whisper-command)
-                 (lambda (_file) '("sh" "-c" "sleep 1 >/dev/null & echo hello")))
+                 ;; Not to be ended together with the shell
+                 (lambda (_file) '("sh" "-c" "trap '' HUP; sleep 1 >/dev/null & echo hello")))
                 ((symbol-function 'yes-or-no-p) (lambda (_prompt) (setq asked t))))
         (should (equal (car (whisper-test--transcribe)) "[hello]")))
       (should-not asked)
@@ -348,7 +480,30 @@ with the request and returns the body.  Return the requests it got, last first."
         (should (equal (whisper--record-command "out.wav")
                        '("ffmpeg" "-loglevel" "error" "-i" "in.mp3" "-ac" "1" "-ar" "16000" "-y" "out.wav"))))
       (let ((whisper--ffmpeg-input-device nil))
-        (should-error (whisper--record-command "out.wav"))))))
+        (should (string-search "ffmpeg-input-device"
+                               (whisper-test--error
+                                (lambda () (whisper--record-command "out.wav")))))))))
+
+(ert-deftest whisper-test-needs-ffmpeg ()
+  (whisper-test--with-env
+    (cl-letf (((symbol-function 'executable-find) #'ignore))
+      (should (string-search "Needs FFmpeg" (whisper-test--error
+                                             (lambda () (whisper--record-command "out.wav")))))
+      (should (string-search "Needs ffplay" (whisper-test--error #'whisper-replay))))))
+
+(ert-deftest whisper-test-media-file ()
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp nil)
+          (file whisper--temp-file))
+      (cl-letf (((symbol-function 'read-file-name) (lambda (&rest _) file))
+                ((symbol-function 'whisper-command) (lambda (_file) '("echo" "hello"))))
+        (with-temp-buffer
+          (whisper-file)
+          (whisper-test--wait)
+          (should (equal (buffer-string) "hello"))
+          (setq file "/nonexistent.mp3")
+          (should (string-search "isn't readable" (whisper-test--error #'whisper-file))))))))
 
 (ert-deftest whisper-test-temp-file-expanded ()
   "FFmpeg and curl do not expand \"~\" in file names."
@@ -364,11 +519,14 @@ with the request and returns the body.  Return the requests it got, last first."
 
 (ert-deftest whisper-test-record-error ()
   (whisper-test--with-env
-    (dolist (case '(("echo oops >&2; exit 1" . "FFmpeg failed to record audio: oops")
+    (dolist (case `(("echo oops >&2; exit 1" . "FFmpeg failed to record audio: oops")
                     ;; FFmpeg uses colors
                     ("printf '\\033[1;35m[out] \\033[0mred\\n' >&2; exit 1"
                      . "FFmpeg failed to record audio: [out] red")
-                    ("exit 1" . "FFmpeg failed to record audio: no output")))
+                    ("exit 1" . "FFmpeg failed to record audio: no output")
+                    ;; Only the end
+                    ("printf 'a%.0s' $(seq 600) >&2; printf z >&2; exit 1"
+                     . ,(concat "FFmpeg failed to record audio: ..." (make-string 499 ?a) "z"))))
       (cl-letf (((symbol-function 'whisper--record-command)
                  (lambda (_file) (list "sh" "-c" (car case)))))
         (with-temp-buffer
@@ -397,7 +555,7 @@ with the request and returns the body.  Return the requests it got, last first."
         (should (equal (car command) "ffplay"))
         (should (equal (car (last command)) whisper--temp-file))
         (let ((whisper--temp-file "/nonexistent.wav"))
-          (should-error (whisper-replay)))))))
+          (should (string-search "no recording" (whisper-test--error #'whisper-replay))))))))
 
 (ert-deftest whisper-test-no-output ()
   "Getting no text is not an error, and the message about it stays visible."
@@ -489,9 +647,80 @@ with the request and returns the body.  Return the requests it got, last first."
               (whisper-display-transcription-buffer nil)
               (whisper-transcription-buffer-name-function (lambda () "*whisper-test*")))
           (should (equal (whisper-test--transcribe) '("[]" 2)))
+          (should-not (get-buffer-window "*whisper-test*"))
+          ;; What was there is replaced
+          (save-window-excursion
+            (let ((whisper-display-transcription-buffer t))
+              (whisper-test--transcribe))
+            (should (get-buffer-window "*whisper-test*")))
           (with-current-buffer "*whisper-test*"
             (should (equal (buffer-string) "ABC"))
             (kill-buffer)))))))
+
+(ert-deftest whisper-test-windows ()
+  "The cursor also moves in other windows where it is at the text."
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp nil)
+          (whisper-return-cursor 'end))
+      (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("printf" "abc"))))
+        (save-window-excursion
+          (delete-other-windows)
+          (let ((other (split-window)))
+            (dolist (case '((2 5) (1 1)))
+              (with-temp-buffer
+                (insert "[]")
+                (set-window-buffer other (current-buffer))
+                (set-window-point other (car case))
+                (goto-char 2)
+                (whisper-run whisper--temp-file)
+                (whisper-test--wait)
+                (should (equal (list (car case) (window-point other)) case))))))))))
+
+(defvar eat-terminal)
+
+(ert-deftest whisper-test-terminals ()
+  "Text is sent to the program in a terminal, and not inserted."
+  (let ((eat-terminal 'terminal)
+        sent)
+    (cl-letf (((symbol-function 'ghostel-send-string) (lambda (text) (push text sent)))
+              ((symbol-function 'vterm-send-string) (lambda (text) (push text sent)))
+              ((symbol-function 'eat-term-send-string) (lambda (&rest args) (push args sent))))
+      (pcase-dolist (`(,mode ,expected) '((ghostel-mode "a") (vterm-mode "a")
+                                          (eat-mode (terminal "a"))))
+        (with-temp-buffer
+          (setq major-mode mode
+                sent nil)
+          (whisper--insert-text "a")
+          (should (equal (list mode sent) (list mode (list expected))))
+          (should (equal (buffer-string) ""))
+          (unless (eq mode 'eat-mode)
+            (setq buffer-read-only t)
+            (let ((whisper-insert-text-at-point t))
+              (whisper--check-buffer-read-only-p))))))))
+
+(ert-deftest whisper-test-exwm ()
+  "Text is pasted in X windows, and not left in the kill ring."
+  (let ((kill-ring '("old"))
+        (kill-ring-yank-pointer nil)
+        (interprogram-cut-function nil)
+        sent)
+    (cl-letf (((symbol-function 'exwm-input--fake-key)
+               (lambda (key) (push (list key (car kill-ring)) sent))))
+      (with-temp-buffer
+        (setq major-mode 'exwm-mode)
+        (whisper--insert-text "a")
+        (should (equal sent '((?\C-v "a"))))
+        (should (equal kill-ring '("old")))
+        (should (equal (buffer-string) ""))))))
+
+(ert-deftest whisper-test-add-prefix ()
+  (cl-flet ((add (prefix text)
+              (let ((whisper--session (make-whisper--session :prefix prefix)))
+                (whisper--add-prefix text))))
+    (should (equal (add "T: " " a ") "T: a "))
+    (should (equal (add "T: " " \n") " \n"))
+    (should (equal (add nil " a") " a"))))
 
 (ert-deftest whisper-test-text-function ()
   (whisper-test--with-env
@@ -519,7 +748,8 @@ with the request and returns the body.  Return the requests it got, last first."
   (whisper-test--with-env
     (with-temp-buffer
       (setq buffer-read-only t)
-      (should-error (whisper-run whisper--temp-file))
+      (should (string-search "read-only" (whisper-test--error
+                                          (lambda () (whisper-run whisper--temp-file)))))
       (should-not (whisper-transcribing-p)))))
 
 ;;;; Settings
@@ -557,7 +787,12 @@ with the request and returns the body.  Return the requests it got, last first."
     ;; Only RET, which gives the default
     (cl-letf (((symbol-function 'completing-read) (lambda (&rest args) (nth 6 args))))
       (whisper-select-language))
-    (should (equal whisper-language "auto"))))
+    (should (equal whisper-language "auto")))
+  (let ((table (whisper--complete-languages)))
+    (should (equal (all-completions "Swe" table) '("Swedish")))
+    ;; In the order of the list, with "auto" first
+    (should (eq (completion-metadata-get (completion-metadata "" table nil) 'display-sort-function)
+                #'identity))))
 
 ;;;; Live preview
 
@@ -586,6 +821,17 @@ with the request and returns the body.  Return the requests it got, last first."
   (whisper-test--with-env
     (let ((audio (whisper-test--audio '(0.1 1) '(0.1 2))))
       (whisper--write-audio audio whisper--temp-file)
+      ;; 6400 bytes, or 6436 with the header; PCM, 1 channel, 16000 Hz, 32000
+      ;; bytes per second, 2 per sample, 16 bits
+      (should (equal (with-temp-buffer
+                       (set-buffer-multibyte nil)
+                       (insert-file-contents-literally whisper--temp-file nil 0 44)
+                       (buffer-string))
+                     (concat "RIFF\x24\x19\0\0WAVEfmt \x10\0\0\0\1\0\1\0"
+                             "\x80\x3e\0\0\0\x7d\0\0\2\0\x10\0data\0\x19\0\0")))
+      (should (equal (whisper--read-audio whisper--temp-file 0) audio))
+      ;; Only whole samples, if it is still being written
+      (write-region "x" nil whisper--temp-file t 'silent)
       (should (equal (whisper--read-audio whisper--temp-file 0) audio))
       (should (equal (whisper--read-audio whisper--temp-file 3200) (substring audio 3200)))
       (should (equal (whisper--read-audio whisper--temp-file 100000) ""))
@@ -608,7 +854,59 @@ with the request and returns the body.  Return the requests it got, last first."
     (should (< 32000 (whisper--quietest audio 1.2) 35200))
     (should (cl-evenp (whisper--quietest audio 1.2)))
     ;; Not far away
-    (should (> (whisper--quietest audio 1.8) 40000))))
+    (should (> (whisper--quietest audio 1.8) 40000)))
+  ;; In the middle of what is equal
+  (should (= (whisper--quietest (whisper-test--audio '(2 5)) 1) 32320))
+  (should (= (whisper--quietest "" 1) 320))
+  ;; Samples can be negative, and larger than a byte
+  (cl-flet ((audio (loud quiet)
+              (cl-flet ((part (seconds sample)
+                          (apply #'concat (make-list (round (* seconds 16000)) sample))))
+                (concat (part 1 loud) (part 0.1 quiet) (part 1 loud)))))
+    (pcase-dolist (`(,loud ,quiet) '(("\0\xf0" "\xff\xff") ("\0\x10" "\xff\0")
+                                     ("\xff\xff" "\0\0") ("\0\x80" "\0\x7f")))
+      (should (< 32000 (whisper--quietest (audio (string-to-unibyte loud)
+                                                 (string-to-unibyte quiet))
+                                          1.2)
+                 35200)))))
+
+(ert-deftest whisper-test-live-stop ()
+  "What is said after the last preview is in the audio that remains."
+  (whisper-test--with-env
+    (should (equal (whisper--live-stop) whisper--temp-file))
+    (let* ((audio (whisper-test--audio '(1 1) '(1 2)))
+           (file (concat whisper--temp-file "-live"))
+           (process (start-process "whisper-test" nil "sleep" "30"))
+           (timer (run-at-time 100 nil #'ignore))
+           (whisper--live (make-whisper--live :file file :process process :timer timer)))
+      (whisper--write-audio audio whisper--temp-file)
+      (unwind-protect
+          (progn
+            (should (equal (whisper--live-stop) whisper--temp-file))
+            (should-not (process-live-p process))
+            (should-not (memq timer timer-list))
+            (setf (whisper--live-offset whisper--live) 32000)
+            (should (equal (whisper--live-stop) file))
+            (should (equal (whisper--read-audio file 0) (substring audio 32000))))
+        (cancel-timer timer)
+        (delete-file file)))))
+
+(ert-deftest whisper-test-live-start ()
+  (whisper-test--with-env
+    (with-temp-buffer
+      (let ((whisper--session (make-whisper--session :buffer (current-buffer)))
+            (started 0))
+        (cl-letf (((symbol-function 'whisper--ensure-server) (lambda () (cl-incf started)))
+                  ((symbol-function 'whisper--live-schedule) #'ignore))
+          (pcase-dolist (`(,whisper-live-preview ,whisper-server-mode ,whisper--ffmpeg-input-file
+                                                 ,live ,servers)
+                         '((t openai nil t 0) (t local nil t 1) (nil openai nil nil 0)
+                           (t nil nil nil 0) (t openai "in.mp3" nil 0)))
+            (setq started 0)
+            (whisper--live-start nil)
+            (should (equal (list whisper-server-mode (and whisper--live t) started)
+                           (list whisper-server-mode live servers)))
+            (whisper--live-end)))))))
 
 (ert-deftest whisper-test-live-find-split ()
   (let ((text " One two. Three t.ex. four. Five six")
@@ -647,7 +945,9 @@ Return a list of the resulting text and the requests, first first."
     (unwind-protect
         (cl-letf (((symbol-function 'whisper--record-command)
                    (lambda (file)
-                     (list "sh" "-c" (concat "trap 'exit 255' INT; cat \"$0\" >\"$1\"; "
+                     (list "sh" "-c" (concat "trap 'exit 255' INT; "
+                                             ;; All of it at once
+                                             "cp \"$0\" \"$1.new\"; mv \"$1.new\" \"$1\"; "
                                              "while :; do sleep 0.02; done")
                            source file))))
           (whisper--write-audio audio source)
@@ -709,34 +1009,82 @@ Return a list of the resulting text and the requests, first first."
       (should (>= (length requests) 4))
       (should-not (cl-some (lambda (request) (string-search "verbose_json" request)) requests)))))
 
+(ert-deftest whisper-test-live-show ()
+  (with-temp-buffer
+    (let ((whisper--session (make-whisper--session))
+          (live (make-whisper--live :overlay (make-overlay 1 1))))
+      (whisper--live-show live " One\n  two ")
+      (let ((shown (overlay-get (whisper--live-overlay live) 'after-string)))
+        (should (equal (substring-no-properties shown) "One two"))
+        (should (eq (get-text-property 3 'face shown) 'whisper-live-preview))
+        ;; The cursor is before it
+        (should (get-text-property 0 'cursor shown)))
+      ;; Only the end, if it is long
+      (whisper--live-show live (concat (make-string 700 ?a) (make-string 599 ?b)))
+      (should (equal (substring-no-properties (overlay-get (whisper--live-overlay live) 'after-string))
+                     (concat "…a" (make-string 599 ?b)))))))
+
+(ert-deftest whisper-test-live-scroll ()
+  (save-window-excursion
+    (with-temp-buffer
+      (insert "text")
+      (set-window-buffer nil (current-buffer))
+      (let* ((height (window-body-height))
+             (width (window-body-width))
+             (live (make-whisper--live :overlay (make-overlay 1 1)))
+             row scrolled)
+        ;; Batch mode does not know where text is shown
+        (cl-letf (((symbol-function 'posn-at-point)
+                   (lambda (&rest _) `(nil nil (0 . 0) 0 nil nil (0 . ,row))))
+                  ((symbol-function 'posn-col-row) (lambda (position &rest _) (nth 6 position)))
+                  ((symbol-function 'recenter) (lambda (line &rest _) (setq scrolled line))))
+          (pcase-dolist (`(,point ,length ,at ,expected)
+                         `((1 10 ,(- height 2) nil) (1 10 ,(1- height) ,(- height 3))
+                           (1 ,(* 2 width) ,(- height 4) nil)
+                           (1 ,(* 2 width) ,(- height 3) ,(- height 5))
+                           ;; The cursor is elsewhere
+                           (3 10 ,(1- height) nil)))
+            (setq row at
+                  scrolled nil)
+            (set-window-point nil point)
+            (whisper--live-scroll live length)
+            (should (equal (list point length at scrolled) (list point length at expected)))))))))
+
 (ert-deftest whisper-test-live-preview-split ()
   :tags '(:slow)
   (whisper-test--with-env
-    (let* ((whisper-live-preview-split 5)
-           (whisper-segment-timestamps t)
-           (audio (whisper-test--audio '(3 100) '(0.2 0) '(3 101)))
-           (result
-            (whisper-test--live
-             audio
-             '("{\"text\":\"One. Two\",\"segments\":[{\"text\":\"One. Two\",\"start\":0,\"end\":6,\"words\":[\
+   (let* ((whisper-live-preview-split 5)
+          (whisper-segment-timestamps t)
+          (audio (whisper-test--audio '(3 100) '(0.2 0) '(3 101)))
+          (show (symbol-function 'whisper--live-show))
+          (shown nil)
+          (result
+           (cl-letf (((symbol-function 'whisper--live-show)
+                      (lambda (live text) (push text shown) (funcall show live text))))
+             (whisper-test--live
+              audio
+              '("{\"text\":\"One. Two\",\"segments\":[{\"text\":\"One. Two\",\"start\":0,\"end\":6,\"words\":[\
 {\"word\":\"One.\",\"start\":1,\"end\":3},{\"word\":\"Two\",\"start\":3.2,\"end\":6}]}]}"
-               "{\"text\":\"Two three\",\"segments\":[{\"text\":\"Two three\",\"start\":1,\"end\":2}]}")
-             (lambda ()
-               (whisper-test--wait-preview " Two three")
-               ;; The cursor follows
-               (should (equal (buffer-string) "[One.]"))
-               (should (= (point) 6)))))
-           (text (car result)))
-      ;; The first sentence is from before the split, and not sent again
-      (should (equal text "[One. Two three]"))
-      (should (string-search (substring audio 0 96000) (car (cadr result))))
-      (dolist (request (cdr (cadr result)))
-        (should (< (length request) 120000))
-        (should (string-search (substring audio -96000) request)))
-      ;; Times are from the start of the recording
-      (should (= (get-text-property 1 'whisper-start text) 0))
-      (should (< 3 (get-text-property 1 'whisper-end text) 3.2))
-      (should (< 4 (get-text-property 6 'whisper-start text) 4.2)))))
+                "{\"text\":\"Two three\",\"segments\":[{\"text\":\"Two three\",\"start\":1,\"end\":2}]}")
+              (lambda ()
+                (whisper-test--wait-preview " Two three")
+                ;; The cursor follows
+                (should (equal (buffer-string) "[One.]"))
+                (should (= (overlay-start (whisper--live-overlay whisper--live)) 6))
+                (should (= (point) 6))))))
+          (text (car result)))
+     ;; What has been inserted is not in the preview as well
+     (should-not (cl-some (lambda (preview) (string-search "One" preview)) shown))
+     ;; The first sentence is from before the split, and not sent again
+     (should (equal text "[One. Two three]"))
+     (should (string-search (substring audio 0 96000) (car (cadr result))))
+     (dolist (request (cdr (cadr result)))
+       (should (< (length request) 120000))
+       (should (string-search (substring audio -96000) request)))
+     ;; Times are from the start of the recording
+     (should (= (get-text-property 1 'whisper-start text) 0))
+     (should (< 3 (get-text-property 1 'whisper-end text) 3.2))
+     (should (< 4 (get-text-property 6 'whisper-start text) 4.2)))))
 
 (defun whisper-test--split-response (first second)
   "Return a response with the text FIRST and SECOND, with a pause between them."
@@ -802,12 +1150,17 @@ Return a list of the resulting text and the requests, first first."
 (ert-deftest whisper-test-live-preview-no-times ()
   "Previews go on if the server cannot say when words were said."
   (whisper-test--with-env
-    (let ((whisper-live-preview-split 1))
-      (should (equal (car (whisper-test--live
-                           (whisper-test--audio '(2 1))
-                           '("{\"error\":\"no verbose_json\"}" "{\"text\":\"One. Two\"}")
-                           (lambda () (whisper-test--wait-preview "One. Two"))))
-                     "[One. Two]")))))
+    (pcase-let* ((whisper-live-preview-split 1)
+                 (`(,text ,requests)
+                  (whisper-test--live
+                   (whisper-test--audio '(2 1))
+                   '("{\"error\":\"no verbose_json\"}" "{\"text\":\"One. Two\"}")
+                   (lambda () (whisper-test--wait-preview "One. Two")))))
+      (should (equal text "[One. Two]"))
+      ;; And do not ask for them again
+      (should (whisper-test--field-p "response_format" "verbose_json" (car requests)))
+      (dolist (request (cdr requests))
+        (should-not (string-search "verbose_json" request))))))
 
 (ert-deftest whisper-test-live-preview-old-recording ()
   "The previous recording, in the same file, is not shown."
@@ -821,7 +1174,8 @@ Return a list of the resulting text and the requests, first first."
       (unwind-protect
           (cl-letf (((symbol-function 'whisper--record-command)
                      (lambda (file)
-                       (list "sh" "-c" (concat "trap 'exit 255' INT; sleep 0.3; cat \"$0\" >\"$1\"; "
+                       (list "sh" "-c" (concat "trap 'exit 255' INT; sleep 0.3; "
+                                               "cp \"$0\" \"$1.new\"; mv \"$1.new\" \"$1\"; "
                                                "while :; do sleep 0.02; done")
                              source file))))
             (whisper--write-audio old whisper--temp-file)
@@ -929,9 +1283,41 @@ Return a list of the resulting text and the requests, first first."
     (let ((whisper-text-function #'whisper-voice-dictated))
       (whisper-run whisper--temp-file))
     (set-window-buffer nil (get-buffer-create "*scratch*"))
+    (insert "[]")
+    (goto-char 1)
     (whisper-test--wait-voice)
     (should-not whisper-test--ran)
-    (should (equal (buffer-string) "One. Two."))))
+    (should (equal (buffer-string) "One. Two.[]"))))
+
+(ert-deftest whisper-test-voice-messages ()
+  (whisper-test--with-voice ""
+    (let ((phrases '(("do it" . whisper-test--command) ("at sign" . "@")))
+          (other (generate-new-buffer "whisper-test"))
+          messages)
+      (unwind-protect
+          (cl-letf (((symbol-function 'message)
+                     (lambda (format &rest args)
+                       (when format (push (apply #'format format args) messages)))))
+            (cl-flet ((said (text buffer)
+                        (setq messages nil)
+                        (whisper-voice--run-phrase text phrases buffer)
+                        messages))
+              (should (equal (said " something else\n" (current-buffer))
+                             '("No voice command for \"something else\"")))
+              (should (equal (said "do it" other)
+                             '("Did not run whisper-test--command, as you have switched buffer")))
+              (should (equal (said "at sign" other)
+                             '("Did not insert \"@\", as you have switched buffer")))
+              (should (equal (said "do it" (current-buffer))
+                             '("Voice command: whisper-test--command")))
+              (said "at sign" (current-buffer))
+              (should (equal (buffer-string) "@"))
+              (setq messages nil)
+              (whisper-voice--perform '("a " whisper-test--command "b")
+                                      (with-current-buffer other (point-marker)))
+              (should (equal messages
+                             '("Did not run whisper-test--command, as you have switched buffer")))))
+        (kill-buffer other)))))
 
 (ert-deftest whisper-test-voice-dictated ()
   (whisper-test--with-voice "One. Computer, do it. Two. Computer: new line. Three."
@@ -985,9 +1371,11 @@ Return a list of the resulting text and the requests, first first."
                         "{\"text\":\" Two.\"}"))
                 (lambda ()
                   (set-window-buffer nil (current-buffer))
-                  (let ((deadline (+ (float-time) 5)))
-                    (while (and (not (equal (string-trim (or (whisper-test--preview) ""))
-                                            (string-trim preview)))
+                  (let ((deadline (+ (float-time) 10)))
+                    (while (and (not (and (equal (string-trim (or (whisper-test--preview) ""))
+                                                 (string-trim preview))
+                                          (equal (list (buffer-string) whisper-test--ran)
+                                                 (list during runs))))
                                 (< (float-time) deadline))
                       (accept-process-output nil 0.02)))
                   (sit-for 0.05)
@@ -1171,7 +1559,8 @@ COMMAND is what to start it with instead of `whisper-run'.  Return the text."
       ;; Never overwritten
       (should (equal (whisper-test--record "echo more" file) (format "[%s-1: MORE]" stamp)))
       ;; Kept if there is no text
-      (should-error (whisper-test--record "exit 1" file))
+      (should (equal (whisper-test--error (lambda () (whisper-test--record "exit 1" file)))
+                     "Transcribing failed: exited with code 1"))
       (should (equal (whisper-test--record "true" file) "[]"))
       (should (equal (directory-files directory nil "wav")
                      (sort (mapcar (lambda (end) (concat stamp end ".wav")) '("" "-1" "-2" "-3"))
@@ -1189,7 +1578,9 @@ COMMAND is what to start it with instead of `whisper-run'.  Return the text."
         (should (equal (whisper-test--record "echo a" file) "[a]")))
       (should-not (directory-files directory nil "wav"))
       (let ((whisper-save-recordings-format "%Y/%m"))
-        (should-error (whisper-test--record "echo a" file)))
+        (should (string-search "cannot contain"
+                               (whisper-test--error
+                                (lambda () (whisper-test--record "echo a" file))))))
       ;; The text is inserted even if saving fails
       (let (warning)
         (cl-letf (((symbol-function 'display-warning)
@@ -1290,6 +1681,8 @@ Return the text of the buffer, if it still exists, and any error."
       (pcase-let ((`(,text ,err) (whisper-test--interrupted during)))
         (should (member text '(nil "one\ntwo\nthree\n")))
         (should (string-search "The text is in *whisper-rescued*" err))
+        (when (eq during #'kill-buffer)
+          (should (string-search "The buffer to insert text in is gone" err)))
         (should (equal (whisper-test--rescued) "hello\n\n")))))
   ;; Not otherwise
   (whisper-test--with-env
@@ -1298,7 +1691,7 @@ Return the text of the buffer, if it still exists, and any error."
 
 (ert-deftest whisper-test-narrowed ()
   :tags '(:slow)
-  (dolist (function '(nil whisper-voice-dictated))
+  (dolist (function '(nil whisper-voice-dictated insert))
     (whisper-test--with-env
       (let ((whisper-text-function function))
         (should (equal (whisper-test--interrupted
@@ -1314,11 +1707,14 @@ Return the text of the buffer, if it still exists, and any error."
           (whisper-insert-text-at-point nil))
       (cl-letf (((symbol-function 'whisper--transcribe-via-openai)
                  (lambda () (error "No connection"))))
-        (should-error
-         (whisper-test--live
-          (whisper-test--audio '(3 100) '(0.2 0) '(3 101))
-          (list (whisper-test--split-response "One." "Two.") "{\"text\":\"Two.\"}")
-          (lambda () (whisper-test--wait-preview "One. Two.")))))
+        (should
+         (equal (whisper-test--error
+                 (lambda ()
+                   (whisper-test--live
+                    (whisper-test--audio '(3 100) '(0.2 0) '(3 101))
+                    (list (whisper-test--split-response "One." "Two.") "{\"text\":\"Two.\"}")
+                    (lambda () (whisper-test--wait-preview "One. Two.")))))
+                "No connection")))
       (should-not whisper--live)
       (should (equal (whisper-test--rescued) "One.\n\n")))))
 
@@ -1381,8 +1777,35 @@ Return the text of the buffer, if it still exists, and any error."
       (setq buffer-read-only t)
       (whisper-voice--perform (list "three" command) (point-marker))
       (should (equal (whisper-test--rescued) "three\n\n")))
+    ;; In the selected window
+    (save-window-excursion
+      (with-temp-buffer
+        (set-window-buffer nil (current-buffer))
+        (setq buffer-read-only t)
+        (whisper-voice--perform (list " three " command "more") (point-marker))
+        (should (equal (whisper-test--rescued) "three\n\nmore\n\n"))))
     (whisper-voice--perform (list "four" command) (make-marker))
     (should (equal (whisper-test--rescued) "four\n\n"))))
+
+(ert-deftest whisper-test-voice-narrowed ()
+  (save-window-excursion
+    (with-temp-buffer
+      (set-window-buffer nil (current-buffer))
+      (insert "one\ntwo\nthree")
+      (let ((marker (copy-marker 5)))
+        (narrow-to-region 9 14)
+        (whisper-voice--perform (list "new " #'ignore) marker))
+      (widen)
+      (should (equal (buffer-string) "one\nnew two\nthree")))))
+
+(ert-deftest whisper-test-voice-closest ()
+  (cl-flet ((closest (heard &rest phrases)
+              (car (whisper-voice--closest heard (mapcar #'list phrases)))))
+    (should (equal (closest "save the filo" "save thy fils" "save the file") "save the file"))
+    (should (equal (closest "save the filo" "save the file" "save thy fils") "save the file"))
+    (should-not (closest "something else" "save the file"))
+    (should (equal (closest "ab" "ac") "ac"))
+    (should-not (closest "ab" "cd"))))
 
 ;;;; Transcribing files
 
@@ -1457,7 +1880,8 @@ Return the text of the buffer, if it still exists, and any error."
     (let ((output (concat directory "a recording.txt")))
       (write-region "old" nil output nil 'silent)
       (cl-letf (((symbol-function 'y-or-n-p) #'ignore))
-        (should-error (whisper-transcribe-file recording "text")))
+        (should (equal (whisper-test--error (lambda () (whisper-transcribe-file recording "text")))
+                       "Not transcribed")))
       (should-not whisper-transcribe--processes)
       (cl-letf (((symbol-function 'y-or-n-p) #'always))
         (whisper-transcribe-file recording "text")
@@ -1525,8 +1949,32 @@ Return the text of the buffer, if it still exists, and any error."
     (whisper-test--wait-transcribe)
     (should (string-match-p "a recording.txt, but it is not complete: Oops" (car messages)))
     (should (equal (whisper-test--contents (concat directory "a recording.txt")) "text\n"))
-    (should-error (whisper-transcribe-file (concat directory "a recording.txt") "text"))
-    (should-error (whisper-transcribe-file (concat directory "nothing.mp3") "text"))))
+    ;; Only the last messages
+    (write-region "printf 'a\\nb\\nc\\n' >&2; exit 1" nil whisper-transcribe-script nil 'silent)
+    (delete-file (concat directory "a recording.txt"))
+    (whisper-transcribe-file recording "text")
+    (whisper-test--wait-transcribe)
+    (should (string-suffix-p ": b\nc" (car messages)))))
+
+(ert-deftest whisper-test-transcribe-refused ()
+  (whisper-test--with-transcribe "echo text"
+    (cl-flet ((refused (message file &optional format)
+                (should (string-search message
+                                       (whisper-test--error
+                                        (lambda ()
+                                          (whisper-transcribe-file file (or format "text"))))))
+                (should-not whisper-transcribe--processes)))
+      (write-region "" nil (concat directory "notes.txt") nil 'silent)
+      (refused "not a recording" (concat directory "notes.txt"))
+      (refused "Cannot read" (concat directory "nothing.mp3"))
+      (refused "Unknown format" recording "doc")
+      (cl-letf (((symbol-function 'file-remote-p) #'always))
+        (refused "Remote files" recording))
+      (let ((whisper-transcribe-command '("no-such-program")))
+        (refused "Cannot find no-such-program" recording))
+      (let ((whisper-transcribe-script "/nonexistent.py"))
+        (refused "Cannot find /nonexistent.py" recording)))
+    (should (= (whisper-transcribe--seconds "1:02:03") 3723))))
 
 (ert-deftest whisper-test-transcribe-progress-and-cancel ()
   (whisper-test--with-transcribe
@@ -1550,7 +1998,23 @@ Return the text of the buffer, if it still exists, and any error."
         (should-not (process-attributes pid))))
     (should (equal (car messages) "Canceled transcribing a recording.mp3"))
     (should-not (file-exists-p (concat directory "a recording.txt")))
-    (should-error (whisper-transcribe-cancel))))
+    (should (string-search "Nothing" (whisper-test--error #'whisper-transcribe-cancel)))))
+
+(ert-deftest whisper-test-transcribe-cancel-one ()
+  (whisper-test--with-transcribe "exec sleep 30"
+    (let ((second (concat directory "second.mp3")))
+      (write-region "" nil second nil 'silent)
+      (whisper-transcribe-file recording "text")
+      (let ((process (whisper-transcribe-file second "text")))
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (_ choices &rest _) (car (assoc recording choices)))))
+          (whisper-transcribe-cancel))
+        (let ((deadline (+ (float-time) 10)))
+          (while (and (cdr whisper-transcribe--processes) (< (float-time) deadline))
+            (accept-process-output nil 0.02)))
+        (should (equal whisper-transcribe--processes (list process)))
+        (whisper-transcribe-cancel)
+        (whisper-test--wait-transcribe)))))
 
 ;;;; Live server
 

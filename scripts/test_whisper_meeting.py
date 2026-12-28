@@ -2,8 +2,13 @@
 
 import array
 import contextlib
+import email
 import http.client
+import http.server
 import io
+import json
+import threading
+import types
 import unittest
 import wave
 from unittest import mock
@@ -32,8 +37,127 @@ def word(text, start, end):
     return {"word": text, "start": start, "end": end}
 
 
+def run_main(arguments, responses, seconds=40, lines=None):
+    """Run the program on SECONDS of audio, without a server or Moonshine.
+
+    RESPONSES are what is transcribed for each part, or errors, and LINES what
+    is found of speakers.  Return an object with what it printed, whether it
+    failed, the seconds in each part, and the threshold for finding speakers.
+    """
+    # The value of each sample is the second it is in
+    samples = array.array("h", [n for n in range(seconds) for _ in range(16000)])
+    output, errors = io.StringIO(), io.StringIO()
+    failed = False
+    with (
+        mock.patch("sys.argv", ["x", "file", *arguments]),
+        mock.patch.object(whisper_meeting, "read_audio", return_value=samples),
+        mock.patch.object(whisper_meeting, "find_speakers", return_value=lines) as find,
+        mock.patch.object(whisper_meeting, "transcribe", side_effect=responses) as transcribe,
+        contextlib.redirect_stdout(output),
+        contextlib.redirect_stderr(errors),
+    ):
+        try:
+            whisper_meeting.main()
+        except SystemExit:
+            failed = True
+    parts = [call.args[0] for call in transcribe.call_args_list]
+    return types.SimpleNamespace(
+        output=output.getvalue(),
+        errors=errors.getvalue(),
+        failed=failed,
+        parts=[(part[0], part[-1] + 1, len(part) / 16000) for part in parts],
+        threshold=find.call_args and find.call_args.args[1],
+    )
+
+
 class Tests(unittest.TestCase):
-    """Tests of what needs neither a server nor Moonshine."""
+    """Tests that need neither a transcription server nor Moonshine."""
+
+    def test_main_speakers(self):
+        lines = [Line(0, 10, 7), Line(12, 40, 3)]
+        segments = [{"text": f"{n}.", "start": n, "end": n + 1} for n in range(3)]
+        texts = [{"text": "One."}, {"text": "0. 1. 2.", "segments": segments}]
+        result = run_main(["--part=20", "--names=Anna, Bo"], texts, lines=lines)
+        self.assertEqual(result.output, "[0:00:00] Anna: One.\n\n[0:00:11] Bo: 0. 1. 2.\n")
+        self.assertEqual(result.parts, [(0, 11, 11), (11, 40, 29)])
+        self.assertEqual((result.failed, result.threshold), (False, 0.6))
+        self.assertIn("Found 2 speakers", result.errors)
+        # Emacs shows the progress from this
+        self.assertIn("Transcribing 0:00:11 of 0:00:40\n", result.errors)
+        result = run_main(["--part=20", "--format=srt"], texts, lines=lines)
+        self.assertTrue(
+            result.output.startswith("1\n00:00:00,000 --> 00:00:11,000\nSpeaker 1: One.")
+        )
+        result = run_main(["--part=20", "--format=vtt"], texts, lines=lines)
+        self.assertTrue(result.output.startswith("WEBVTT\n\n1\n00:00:00.000 --> 00:00:11.000\n<v "))
+
+    def test_main_failed_part(self):
+        texts = [{"text": "One."}, OSError("Oops"), {"text": "Three."}, {"text": "Four."}]
+        result = run_main(["--no-speakers", "--part=10"], texts, seconds=27)
+        self.assertTrue(result.failed)
+        self.assertIn("Failed: Oops", result.errors)
+        # All that was transcribed is there once, and in order
+        said = [line.split("] ")[1] for line in result.output.split("\n") if line]
+        self.assertEqual(said[0], "One.")
+        self.assertRegex(said[1], r"^!: Could not transcribe until 0:00:1\d$")
+        self.assertEqual(" ".join(said[2:]), "Three. Four.")
+
+    def test_transcribe(self):
+        requests, responses = [], []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append((self.path, self.headers, body))
+                status, response = responses.pop(0)
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(response)
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        args = types.SimpleNamespace(
+            url=f"http://127.0.0.1:{server.server_port}/", model="m", language="sv", timeout=10
+        )
+        samples = array.array("h", [1, 2, 3])
+
+        def ask(status, response):
+            responses.append((status, response))
+            return whisper_meeting.transcribe(samples, args)
+
+        with mock.patch.dict("os.environ", {"WHISPER_API_KEY": "secret"}):
+            self.assertEqual(ask(200, b'{"text": "Hej"}'), {"text": "Hej"})
+        path, headers, body = requests[0]
+        self.assertEqual(path, "/v1/audio/transcriptions")
+        self.assertEqual(headers["Authorization"], "Bearer secret")
+        form = email.message_from_bytes(
+            f"Content-Type: {headers['Content-Type']}\r\n\r\n".encode() + body
+        )
+        self.assertEqual(form.defects, [])
+        fields = {
+            part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+            for part in form.get_payload()
+        }
+        self.assertEqual(
+            fields,
+            {
+                "model": b"m",
+                "language": b"sv",
+                "response_format": b"verbose_json",
+                "file": wav(samples),
+            },
+        )
+        with self.assertRaisesRegex(OSError, "400.*no such model") as caught:
+            ask(400, b"no such model")
+        caught.exception.__cause__.close()
+        for bad in ([], {}, {"text": None}):
+            with self.assertRaisesRegex(OSError, "no text in the response"):
+                ask(200, json.dumps(bad).encode())
 
     def test_split_times(self):
         lines = [Line(i * 10, i * 10 + 8, 0) for i in range(10)]
@@ -50,12 +174,26 @@ class Tests(unittest.TestCase):
             split_times([Line(0, 25, 0), Line(23, 60, 1)], 60, 30), [(0, 24), (24, 60)]
         )
 
+    def test_split_times_limits(self):
+        # Exactly the longest is not split
+        self.assertEqual(split_times([Line(0, 9, 0), Line(11, 30, 0)], 30, 30), [(0, 30)])
+        # Rather a long part than a very short one
+        lines = [Line(0, 4, 0), Line(6, 49, 0), Line(51, 60, 0)]
+        self.assertEqual(split_times(lines, 60, 30), [(0, 50), (50, 60)])
+        # Also when it does not start at 0
+        lines = [Line(0, 29, 0), Line(31, 34, 0), Line(36, 69, 0), Line(71, 90, 0)]
+        self.assertEqual(split_times(lines, 90, 30), [(0, 30), (30, 70), (70, 90)])
+
     def test_split_quiet(self):
         loud, quiet = array.array("h", [900, -900]), array.array("h", [5, -5])
         samples = loud * (8000 * 25) + quiet * 8000 + loud * (8000 * 24)
         (first, second) = split_quiet(samples, 30)
         self.assertTrue(25 < first[1] < 26)
         self.assertEqual((first[0], second), (0, (first[1], 50)))
+        # In the middle of a short pause
+        samples = loud * (8000 * 25) + quiet * 1600 + loud * (8000 * 24)
+        self.assertAlmostEqual(split_quiet(samples, 30)[0][1], 25.1, delta=0.03)
+        self.assertEqual(len(split_quiet(loud * (8000 * 30), 30)), 1)
         parts = split_quiet(loud * (8000 * 100), 30)
         self.assertEqual(parts[-1][1], 100)
         self.assertTrue(all(0 < end - start <= 30 for start, end in parts))
@@ -68,6 +206,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(render_text(turns), "[0:00:00] 0 1. 2 3.\n\n[0:00:40] 4 5. 6 7.\n")
         self.assertIn("\n0\n", render_subtitles(turns, False))
         self.assertNotIn("<v", render_subtitles(turns, True))
+
+    def test_paragraphs(self):
+        said = [Unit(0, 1, "One. "), Unit(30, 30.4, "Two. "), Unit(30.5, 32, "Three.")]
+        self.assertEqual(paragraphs(said), [("", said[:2]), ("", said[2:])])
 
     def test_units(self):
         response = {
@@ -92,6 +234,17 @@ class Tests(unittest.TestCase):
         # Split by the model, but one word
         self.assertEqual(result[1][:2], (11, 11.4))
         self.assertEqual(result[-1], Unit(15, 16, "Hallå"))
+
+    def test_units_not_found(self):
+        # The word is there, but so much later that it must be another one
+        text = "One, " + "and more " * 4 + "two. Three"
+        result = units({"text": text, "words": [word("One", 0, 1), word("two", 1, 2)]}, 0, 9)
+        self.assertEqual(result, [Unit(0, 1, text)])
+        # What follows is still found
+        result = units(
+            {"text": "a b c", "words": [word("a", 0, 1), word("x", 1, 2), word("c", 2, 3)]}, 0, 9
+        )
+        self.assertEqual(result, [Unit(0, 1, "a b "), Unit(2, 3, "c")])
 
     def test_units_line_breaks(self):
         self.assertEqual(
@@ -119,6 +272,9 @@ class Tests(unittest.TestCase):
             (9, 9, 1),
         ):
             self.assertEqual(speaker_in(lines, start, end), speaker, (start, end))
+        # Other lines of a speaker do not matter
+        lines = [Line(0, 1, 0), Line(2, 3, 1), Line(20, 30, 0)]
+        self.assertEqual(speaker_in(lines, 0, 1), 0)
 
     def test_units_without_times(self):
         for item in ({"text": "a"}, {"text": "a", "start": None, "end": 1}):
@@ -158,6 +314,12 @@ class Tests(unittest.TestCase):
         ]
         # "now?" is a little late, but belongs to the sentence
         self.assertEqual(turns(said, lines), [[0, 0, "Are you there now?"], [1, 5, "Yes I am."]])
+        # A short answer is a sentence of its own
+        long = [Unit(n / 2, n / 2 + 0.5, f"{n} ") for n in range(7)]
+        long += [Unit(3.5, 4, "7? "), Unit(5, 6, "Yes. "), Unit(3, 3.5, "Good.")]
+        self.assertEqual(
+            turns(long, lines), [[0, 0, "0 1 2 3 4 5 6 7?"], [1, 5, "Yes."], [0, 3, "Good."]]
+        )
         # Someone else finishing a sentence is kept
         self.assertEqual(
             turns([Unit(1, 2, "It is "), Unit(5, 6, "blue.")], lines),
@@ -200,6 +362,37 @@ class Tests(unittest.TestCase):
         )
         self.assertEqual(render_subtitles([], False), "")
 
+    def test_subtitles_split(self):
+        def texts(*said):
+            cues = render_subtitles([("", [Unit(*unit) for unit in said])], False)
+            return [cue.split("\n", 2)[2].strip() for cue in cues.split("\n\n")]
+
+        # At a pause
+        self.assertEqual(texts((0, 1, "a "), (1.5, 2, "b ")), ["a b"])
+        self.assertEqual(texts((0, 1, "a "), (4, 5, "b ")), ["a", "b"])
+        # After a sentence, but only if it is long
+        long = "x" * 30 + " " + "y" * 20 + ". "
+        self.assertEqual(texts((0, 1, "a. "), (1, 2, "b ")), ["a. b"])
+        self.assertEqual(texts((0, 2, long), (2, 3, "b "))[1:], ["b"])
+        # When shown for too long
+        self.assertEqual(texts(*((n, n + 1, f"{n} ") for n in range(9)))[0], "0 1 2 3 4 5")
+
+    def test_subtitles_overlap(self):
+        turns = [("", [Unit(0, 5, "a")]), ("", [Unit(3, 4, "b")]), ("", [Unit(3, 6, "c")])]
+        times = [cue.split("\n")[1] for cue in render_subtitles(turns, False).split("\n\n")]
+        self.assertEqual(
+            times,
+            [
+                "00:00:00,000 --> 00:00:03,000",
+                "00:00:03,000 --> 00:00:04,000",
+                "00:00:04,000 --> 00:00:06,000",
+            ],
+        )
+        self.assertIn(
+            "01:01:01,500 --> 01:01:03,000",
+            render_subtitles([("", [Unit(3661.5, 3663, "a")])], False),
+        )
+
     def test_subtitles_long(self):
         # A model that only gives times for a long segment
         text = " ".join(f"word{n}" for n in range(100))
@@ -221,7 +414,7 @@ class Tests(unittest.TestCase):
     def test_wav(self):
         samples = array.array("h", [1, -2, 300])
         with wave.open(io.BytesIO(wav(samples))) as reader:
-            self.assertEqual(reader.getframerate(), 16000)
+            self.assertEqual(reader.getparams()[:4], (1, 2, 16000, 3))
             self.assertEqual(reader.readframes(9), b"\x01\x00\xfe\xff\x2c\x01")
 
 
