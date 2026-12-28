@@ -25,6 +25,8 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
   `(let* ((whisper--temp-file (make-temp-file "whisper-test-" nil ".wav" "not really audio"))
           (whisper--marker (make-marker))
           (whisper--point-buffer nil)
+          (whisper--text-function nil)
+          (whisper-text-function nil)
           (whisper--ffmpeg-input-file nil)
           (whisper--recording-process nil)
           (whisper--transcribing-process nil)
@@ -395,6 +397,28 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
           (with-current-buffer "*whisper-test*"
             (should (equal (buffer-string) "ABC"))
             (kill-buffer)))))))
+
+(ert-deftest whisper-test-text-function ()
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp nil)
+          (calls nil))
+      (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("printf" "abc"))))
+        (with-temp-buffer
+          (insert "[]")
+          (goto-char 2)
+          (let ((buffer (current-buffer)))
+            ;; Only bound while starting
+            (let ((whisper-text-function
+                   (lambda (text) (push (list text (current-buffer) (point)) calls))))
+              (whisper-run whisper--temp-file))
+            (goto-char 1)
+            (whisper-test--wait)
+            (should (equal calls `(("abc" ,buffer 2))))
+            (should (equal (buffer-string) "[]"))))
+        ;; The next one is inserted as usual
+        (should (equal (whisper-test--transcribe) '("[abc]" 2)))
+        (should (= (length calls) 1))))))
 
 (ert-deftest whisper-test-read-only-buffer ()
   (whisper-test--with-env

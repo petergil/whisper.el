@@ -223,6 +223,16 @@ they want to.  Whether this buffer is displayed is controlled by
   :type 'boolean
   :group 'whisper)
 
+(defcustom whisper-text-function nil
+  "Function to call with the transcribed text, instead of inserting it.
+It is called in the buffer where recording was started, with point where it was
+then, and after `whisper-after-transcription-hook'.
+
+What counts is the value when recording starts.  A command can therefore bind
+this around a call to `whisper-run' to only affect that recording."
+  :type '(choice (const :tag "Insert the text" nil) function)
+  :group 'whisper)
+
 (defcustom whisper-display-transcription-buffer t
   "Whether to display the temporary buffer with transcription.
 
@@ -310,6 +320,8 @@ This hook will be run in the original buffer the text was just inserted."
 (defvar whisper--compilation-buffer-name "*whisper-compilation*")
 
 (defvar whisper--point-buffer nil)
+(defvar whisper--text-function nil
+  "Value of `whisper-text-function' when the current recording was started.")
 (defvar whisper--compilation-buffer nil)
 
 (defvar whisper--recording-process nil)
@@ -509,7 +521,7 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
 
 (defun whisper--record-audio ()
   "Start audio recording process in the background."
-  (when whisper-insert-text-at-point
+  (when (or whisper-insert-text-at-point whisper--text-function)
     (with-current-buffer whisper--point-buffer
       (setq whisper--marker (point-marker))))
   (if whisper--ffmpeg-input-file
@@ -639,6 +651,19 @@ Signal an error with the server's message if there is no transcribed text."
                                    kill-ring-yank-pointer kill-ring)))
      (t (insert text)))))
 
+(defun whisper--insert-at-marker (text)
+  "Insert TEXT where recording was started, and place the cursor."
+  (with-current-buffer (marker-buffer whisper--marker)
+    (let (end-pos)
+      (save-excursion
+        (goto-char whisper--marker)
+        (whisper--insert-text text)
+        (setq end-pos (point)))
+      (pcase whisper-return-cursor
+        ((or 'start 't) (goto-char whisper--marker))
+        ('end (goto-char end-pos)))
+      (run-hooks 'whisper-after-insert-hook))))
+
 (defun whisper--handle-transcription-output (pre-processor)
   "Handle transcription output after process finishes.
 
@@ -657,19 +682,16 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
                               (funcall f)))
                           nil)))
     (when (> (buffer-size) 0)
-      (if whisper-insert-text-at-point
+      (cond
+       (whisper--text-function
+        (let ((text (buffer-string)))
           (with-current-buffer (marker-buffer whisper--marker)
-            (let ((text (with-current-buffer (get-buffer whisper--stdout-buffer-name)
-                          (buffer-string)))
-                  end-pos)
-              (save-excursion
-                (goto-char whisper--marker)
-                (whisper--insert-text text)
-                (setq end-pos (point)))
-              (pcase whisper-return-cursor
-                ((or 'start 't) (goto-char whisper--marker))
-                ('end (goto-char end-pos)))
-              (run-hooks 'whisper-after-insert-hook)))
+            (save-excursion
+              (goto-char whisper--marker)
+              (funcall whisper--text-function text)))))
+       (whisper-insert-text-at-point
+        (whisper--insert-at-marker (buffer-string)))
+       (t
         (with-current-buffer
             (get-buffer-create (funcall whisper-transcription-buffer-name-function))
           (erase-buffer)
@@ -677,7 +699,7 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
           (when whisper-display-transcription-buffer
             (display-buffer (current-buffer))
             (visual-line-mode))
-          (run-hooks 'whisper-after-insert-hook))))))
+          (run-hooks 'whisper-after-insert-hook)))))))
 
 (defun whisper--cleanup-transcription ()
   "Clean up after transcription is finished or killed."
@@ -1012,7 +1034,8 @@ This is a dwim function that does different things depending on current state:
       (when-let* ((proc (get-buffer-process whisper--compilation-buffer)))
 	    (interrupt-process proc)))
      (t
-      (setq whisper--point-buffer (current-buffer))
+      (setq whisper--point-buffer (current-buffer)
+            whisper--text-function whisper-text-function)
       (run-hooks 'whisper-before-transcription-hook)
       (when (and whisper-install-whispercpp
                  (not (memq whisper-server-mode '(openai remote))))

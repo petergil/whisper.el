@@ -118,6 +118,7 @@ There are a few hooks provided for registering user defined actions:
           (lambda ()
             (whisper--break-sentences 5))) ;; add a paragraph break every 5 sentences
   #+end_src
+- =whisper-text-function=: Not a hook, but a function to call with the text instead of inserting it. The value when recording starts is used, so your own command can bind it around =whisper-run= to do something else with just that recording.
 - =whisper-after-insert-hook=: These functions are run after transcription is completed and the text has been inserted into the original buffer.
 
 *** Performance Guide for Advanced Users
