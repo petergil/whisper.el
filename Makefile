@@ -3,7 +3,7 @@ SHELLCHECK ?= shellcheck
 PYTHON ?= python3
 RUFF ?= ruff
 
-.PHONY: test test-emacs test-python coverage lint lint-shellcheck lint-emacs lint-python pre-commit install-hooks
+.PHONY: test test-emacs test-python coverage lint lint-shellcheck lint-emacs lint-python format pre-commit install-hooks fixup
 
 test: test-emacs test-python
 
@@ -28,6 +28,13 @@ lint-emacs:
 
 lint-python:
 	$(RUFF) check --no-cache scripts
+	$(RUFF) format --no-cache --check scripts
+
+# Only the Python files
+format:
+	$(RUFF) format --no-cache scripts
+
+fixup: format
 
 pre-commit: lint test
 

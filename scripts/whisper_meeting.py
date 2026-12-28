@@ -41,8 +41,22 @@ Unit = namedtuple("Unit", "start end text")
 
 def read_audio(path):
     """Return the audio of any media file as 16 bit mono samples."""
-    command = ["ffmpeg", "-loglevel", "error", "-nostdin", "-i", path, "-vn",
-               "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"]
+    command = [
+        "ffmpeg",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-i",
+        path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(RATE),
+        "-f",
+        "s16le",
+        "-",
+    ]
     result = subprocess.run(command, stdout=subprocess.PIPE, check=False)
     if result.returncode != 0:
         sys.exit(f"FFmpeg could not read {path}")
@@ -56,22 +70,30 @@ def find_speakers(samples, threshold):
     except ImportError:
         sys.exit("This needs the Python package moonshine-voice, see the README")
     # Its text is not used, so the smallest model will do
-    path, arch = download.get_model_for_language(
-        "en", moonshine_api.ModelArch.TINY_STREAMING)
+    path, arch = download.get_model_for_language("en", moonshine_api.ModelArch.TINY_STREAMING)
     engine = transcriber.Transcriber(
-        model_path=path, model_arch=arch,
-        options={"identify_speakers": "true", "skip_transcription": "true",
-                 "speaker_id_cluster_threshold": str(threshold),
-                 # Shorter than the default, to notice short pauses.  Each piece
-                 # between pauses is taken to be by one speaker.
-                 "vad_window_duration": "0.2"})
+        model_path=path,
+        model_arch=arch,
+        options={
+            "identify_speakers": "true",
+            "skip_transcription": "true",
+            "speaker_id_cluster_threshold": str(threshold),
+            # Shorter than the default, to notice short pauses.  Each piece
+            # between pauses is taken to be by one speaker.
+            "vad_window_duration": "0.2",
+        },
+    )
     try:
         transcript = engine.transcribe_without_streaming(
-            [sample / 32768 for sample in samples], RATE)
+            [sample / 32768 for sample in samples], RATE
+        )
     finally:
         engine.close()
-    return [Line(line.start_time, line.start_time + line.duration, line.speaker_index)
-            for line in transcript.lines if line.has_speaker_id]
+    return [
+        Line(line.start_time, line.start_time + line.duration, line.speaker_index)
+        for line in transcript.lines
+        if line.has_speaker_id
+    ]
 
 
 def split_times(lines, duration, longest):
@@ -114,17 +136,27 @@ def transcribe(samples, args):
     """Return the server's response for SAMPLES."""
     boundary = uuid.uuid4().hex
     body = b""
-    for name, value in (("model", args.model), ("language", args.language),
-                        ("response_format", "verbose_json")):
-        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
-                 f"\r\n\r\n{value}\r\n").encode()
-    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
-             'filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n').encode()
+    for name, value in (
+        ("model", args.model),
+        ("language", args.language),
+        ("response_format", "verbose_json"),
+    ):
+        body += (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+        ).encode()
+    body += (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+        'filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n'
+    ).encode()
     body += wav(samples) + f"\r\n--{boundary}--\r\n".encode()
     request = urllib.request.Request(
-        args.url.rstrip("/") + "/v1/audio/transcriptions", body,
-        {"Content-Type": f"multipart/form-data; boundary={boundary}",
-         "Authorization": "Bearer " + os.environ.get("WHISPER_API_KEY", "none")})
+        args.url.rstrip("/") + "/v1/audio/transcriptions",
+        body,
+        {
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Authorization": "Bearer " + os.environ.get("WHISPER_API_KEY", "none"),
+        },
+    )
     try:
         with urllib.request.urlopen(request, timeout=args.timeout) as response:
             result = json.load(response)
@@ -163,8 +195,10 @@ def units(response, start, end):
         return [Unit(start, end, text)] if text.strip() else []
     # What was not found goes with what is before it, so that no text is lost
     starts = [0] + [at for at, _, _ in found[1:]] + [len(text)]
-    return [Unit(first, last, text[a:b])
-            for (_, first, last), (a, b) in zip(found, pairwise(starts), strict=True)]
+    return [
+        Unit(first, last, text[a:b])
+        for (_, first, last), (a, b) in zip(found, pairwise(starts), strict=True)
+    ]
 
 
 def speaker_in(lines, start, end):
@@ -186,9 +220,9 @@ def assign(all_units, lines):
     first = 0
     for index, unit in enumerate(all_units):
         if re.search(r"[.!?…。！？][\"'”’»)]*\s*$", unit.text) or index == len(all_units) - 1:
-            (common, count), = Counter(speakers[first:index + 1]).most_common(1)
+            ((common, count),) = Counter(speakers[first : index + 1]).most_common(1)
             if count >= SAME_SPEAKER * (index + 1 - first):
-                speakers[first:index + 1] = [common] * (index + 1 - first)
+                speakers[first : index + 1] = [common] * (index + 1 - first)
             first = index + 1
     turns = []
     for speaker, unit in zip(speakers, all_units, strict=True):
@@ -225,21 +259,41 @@ def render(turns, names):
 def main():
     """Run the program."""
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="The environment variable WHISPER_API_KEY is used if the server needs a key.")
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="The environment variable WHISPER_API_KEY is used if the server needs a key.",
+    )
     parser.add_argument("file", help="audio or video file")
     parser.add_argument("--url", default="http://localhost:13305", help="server (%(default)s)")
     parser.add_argument("--model", default="whisper-v3-turbo-FLM", help="(%(default)s)")
     parser.add_argument("--language", default="en", help="(%(default)s)")
-    parser.add_argument("--names", default="", metavar="A,B,...",
-                        help="names of the speakers, in the order they first speak")
-    parser.add_argument("--threshold", type=float, default=0.6,
-                        help="lower if different people are taken for one, higher if"
-                        " one is taken for several (%(default)s)")
-    parser.add_argument("--part", type=float, default=30, metavar="SECONDS",
-                        help="about how much to send to the server at a time (%(default)s)")
-    parser.add_argument("--timeout", type=float, default=300, metavar="SECONDS",
-                        help="how long to wait for each part (%(default)s)")
+    parser.add_argument(
+        "--names",
+        default="",
+        metavar="A,B,...",
+        help="names of the speakers, in the order they first speak",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=0.6,
+        help="lower if different people are taken for one, higher if"
+        " one is taken for several (%(default)s)",
+    )
+    parser.add_argument(
+        "--part",
+        type=float,
+        default=30,
+        metavar="SECONDS",
+        help="about how much to send to the server at a time (%(default)s)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=300,
+        metavar="SECONDS",
+        help="how long to wait for each part (%(default)s)",
+    )
     args = parser.parse_args()
 
     samples = read_audio(args.file)
@@ -251,7 +305,7 @@ def main():
     turns, pending, failed = [], [], False
     for start, end in split_times(lines, duration, args.part):
         print(f"Transcribing {clock(start)} of {clock(duration)}", file=sys.stderr)
-        part = samples[int(start * RATE):int(end * RATE)]
+        part = samples[int(start * RATE) : int(end * RATE)]
         try:
             new = units(transcribe(part, args), start, end)
             # Parts have no space between them
@@ -267,7 +321,7 @@ def main():
     names = [name.strip() for name in args.names.split(",") if name.strip()]
     print(render(turns, names), end="")
     if failed:
-        sys.exit("Some parts could not be transcribed; they are marked with \"!\"")
+        sys.exit('Some parts could not be transcribed; they are marked with "!"')
 
 
 if __name__ == "__main__":
