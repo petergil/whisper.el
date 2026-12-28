@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 import urllib.error
 import urllib.request
 import uuid
@@ -32,6 +33,14 @@ from itertools import pairwise
 RATE = 16000
 # The part of a sentence that one speaker must have to get all of it
 SAME_SPEAKER = 0.7
+# Limits for each subtitle: characters in a line, lines, seconds, and the length
+# of a pause that starts a new one
+SUBTITLE_WIDTH = 42
+SUBTITLE_LINES = 2
+SUBTITLE_TIME = 6
+SUBTITLE_PAUSE = 1.5
+
+SENTENCE_END = re.compile(r"[.!?…。！？][\"'”’»)]*\s*$")
 
 # When SPEAKER, a number, talks, in seconds
 Line = namedtuple("Line", "start end speaker")
@@ -214,12 +223,12 @@ def speaker_in(lines, start, end):
 
 
 def assign(all_units, lines):
-    """Return a list of [speaker, time, text] turns for ALL_UNITS."""
+    """Return a list of (speaker, units) turns for ALL_UNITS."""
     speakers = [speaker_in(lines, unit.start, unit.end) if lines else 0 for unit in all_units]
     # Times are not exact, so do not let a word or two of a sentence stray
     first = 0
     for index, unit in enumerate(all_units):
-        if re.search(r"[.!?…。！？][\"'”’»)]*\s*$", unit.text) or index == len(all_units) - 1:
+        if SENTENCE_END.search(unit.text) or index == len(all_units) - 1:
             ((common, count),) = Counter(speakers[first : index + 1]).most_common(1)
             if count >= SAME_SPEAKER * (index + 1 - first):
                 speakers[first : index + 1] = [common] * (index + 1 - first)
@@ -227,12 +236,15 @@ def assign(all_units, lines):
     turns = []
     for speaker, unit in zip(speakers, all_units, strict=True):
         if turns and turns[-1][0] == speaker:
-            turns[-1][2] += unit.text
+            turns[-1][1].append(unit)
         else:
-            turns.append([speaker, unit.start, unit.text])
-    for turn in turns:
-        turn[2] = " ".join(turn[2].split())
-    return [turn for turn in turns if turn[2]]
+            turns.append((speaker, [unit]))
+    return [(speaker, said) for speaker, said in turns if join(said)]
+
+
+def join(said):
+    """Return the text of the units SAID, with normal spaces."""
+    return " ".join("".join(unit.text for unit in said).split())
 
 
 def clock(seconds):
@@ -242,17 +254,94 @@ def clock(seconds):
     return f"{hours}:{minutes:02}:{seconds:02}"
 
 
-def render(turns, names):
-    """Return TURNS as text, using NAMES for speakers in order of appearance."""
+def name_speakers(turns, names):
+    """Return TURNS with NAMES for the speakers, in order of appearance."""
     order = {}
     result = []
-    for speaker, time, text in turns:
+    for speaker, said in turns:
         if speaker is None:
             name = "!"
         else:
             number = order.setdefault(speaker, len(order))
             name = names[number] if number < len(names) else f"Speaker {number + 1}"
-        result.append(f"[{clock(time)}] {name}: {text}\n")
+        result.append((name, said))
+    return result
+
+
+def render_text(turns):
+    """Return TURNS, with names, as text."""
+    return "\n".join(f"[{clock(said[0].start)}] {name}: {join(said)}\n" for name, said in turns)
+
+
+def words(said):
+    """Return the units SAID split into words, with estimated times if needed."""
+    result = []
+    for unit in said:
+        parts = re.findall(r"\s*\S+\s*", unit.text)
+        length = sum(map(len, parts))
+        time = unit.start
+        for part in parts:
+            end = time + (unit.end - unit.start) * len(part) / length
+            result.append(Unit(time, end, part))
+            time = end
+    return result
+
+
+def subtitles(said, room):
+    """Split the units SAID by one speaker into those for each subtitle.
+
+    The first has ROOM for that many characters less than the others.
+    """
+    result, current = [], []
+    for unit in words(said):
+        if current:
+            text = join(current)
+            limit = SUBTITLE_WIDTH * SUBTITLE_LINES - (0 if result else room)
+            between_words = current[-1].text[-1].isspace() or unit.text[0].isspace()
+            if between_words and (
+                len(textwrap.wrap(join([*current, unit]), SUBTITLE_WIDTH)) > SUBTITLE_LINES
+                or len(text) + 1 + len(unit.text.strip()) > limit
+                or unit.end - current[0].start > SUBTITLE_TIME
+                or unit.start - current[-1].end > SUBTITLE_PAUSE
+                or (SENTENCE_END.search(text) and len(text) > SUBTITLE_WIDTH)
+            ):
+                result.append(current)
+                current = []
+        current.append(unit)
+    return [*result, current] if current else result
+
+
+def render_subtitles(turns, vtt):
+    """Return TURNS, with names, as subtitles in the SRT format, or WebVTT if VTT."""
+
+    def stamp(seconds):
+        rest = round(seconds * 1000) % 1000
+        whole = round(seconds * 1000) // 1000
+        hours, minutes = divmod(whole // 60, 60)
+        return f"{hours:02}:{minutes:02}:{whole % 60:02}{'.' if vtt else ','}{rest:03}"
+
+    cues = []
+    for name, said in turns:
+        prefix = "" if vtt else f"{name}: "
+        for index, part in enumerate(subtitles(said, len(prefix))):
+            text = (prefix if index == 0 else "") + join(part)
+            lines = "\n".join(textwrap.wrap(text, SUBTITLE_WIDTH))
+            if vtt:
+                lines = lines.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                safe = re.sub(r"[&<>]", "", name)
+                lines = f"<v {safe}>{lines}"
+            cues.append([part[0].start, part[-1].end, lines])
+    result = ["WEBVTT\n"] if vtt else []
+    previous = 0
+    for index, (start, end, lines) in enumerate(cues):
+        # Models can give times that overlap, or are too short to read
+        start = max(start, previous)
+        following = cues[index + 1][0] if index + 1 < len(cues) else float("inf")
+        end = max(end, min(start + 1, following), start + 0.1)
+        if start < following < end:
+            end = following
+        previous = end
+        result.append(f"{index + 1}\n{stamp(start)} --> {stamp(end)}\n{lines}\n")
     return "\n".join(result)
 
 
@@ -267,6 +356,12 @@ def main():
     parser.add_argument("--url", default="http://localhost:13305", help="server (%(default)s)")
     parser.add_argument("--model", default="whisper-v3-turbo-FLM", help="(%(default)s)")
     parser.add_argument("--language", default="en", help="(%(default)s)")
+    parser.add_argument(
+        "--format",
+        choices=("text", "srt", "vtt"),
+        default="text",
+        help="text, or subtitles as SRT or WebVTT (%(default)s)",
+    )
     parser.add_argument(
         "--names",
         default="",
@@ -316,10 +411,14 @@ def main():
             failed = True
             turns += assign(pending, lines)
             pending = []
-            turns.append([None, start, f"Could not transcribe until {clock(end)}"])
+            turns.append((None, [Unit(start, end, f"Could not transcribe until {clock(end)}")]))
     turns += assign(pending, lines)
     names = [name.strip() for name in args.names.split(",") if name.strip()]
-    print(render(turns, names), end="")
+    turns = name_speakers(turns, names)
+    if args.format == "text":
+        print(render_text(turns), end="")
+    else:
+        print(render_subtitles(turns, args.format == "vtt"), end="")
     if failed:
         sys.exit('Some parts could not be transcribed; they are marked with "!"')
 

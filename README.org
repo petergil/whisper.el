@@ -120,6 +120,8 @@ uv run --script scripts/whisper_meeting.py meeting.mp3 --names Anna,Bo > meeting
 
 The text comes from an OpenAI compatible server that can give the times of words, by default [[https://lemonade-server.ai][lemonade]] on =localhost:13305=. Choose the =--model= and =--language= to use. The model matters for who gets which words: with lemonade, =cohere-transcribe2-nano-FLM= gives good times for words, and =whisper-v3-turbo-FLM= (the default) for sentences, while those of =Whisper-Large-v3-Turbo= are often half a second off. Who speaks when comes from [[https://github.com/moonshine-ai/moonshine][Moonshine Voice]], which runs in the script itself. [[https://docs.astral.sh/uv/][uv]] installs that when needed; without it, install the Python package =moonshine-voice= yourself. The first run also downloads a small model.
 
+With =--format srt= or =--format vtt=, it makes subtitles instead. Their times are best with a model that gives times for words; otherwise they are estimated within each sentence.
+
 =--names= are in the order people first speak. If different people are taken for one, try a lower =--threshold=, and if one person is taken for several, a higher one. Expect some mistakes, mostly in short remarks and when people talk at the same time.
 
 *** Note on recording quality

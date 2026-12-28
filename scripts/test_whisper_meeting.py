@@ -5,7 +5,20 @@ import io
 import unittest
 import wave
 
-from whisper_meeting import Line, Unit, assign, clock, render, speaker_in, split_times, units, wav
+from whisper_meeting import (
+    Line,
+    Unit,
+    assign,
+    clock,
+    join,
+    name_speakers,
+    render_subtitles,
+    render_text,
+    speaker_in,
+    split_times,
+    units,
+    wav,
+)
 
 
 def word(text, start, end):
@@ -83,6 +96,9 @@ class Tests(unittest.TestCase):
             self.assertEqual(speaker_in(lines, start, end), speaker, (start, end))
 
     def test_assign(self):
+        def turns(said, lines):
+            return [[speaker, own[0].start, join(own)] for speaker, own in assign(said, lines)]
+
         lines = [Line(0, 4, 0), Line(4, 10, 1)]
         said = [
             Unit(0, 1, "Are "),
@@ -93,23 +109,66 @@ class Tests(unittest.TestCase):
             Unit(6, 7, "I  am."),
         ]
         # "now?" is a little late, but belongs to the sentence
-        self.assertEqual(assign(said, lines), [[0, 0, "Are you there now?"], [1, 5, "Yes I am."]])
+        self.assertEqual(turns(said, lines), [[0, 0, "Are you there now?"], [1, 5, "Yes I am."]])
         # Someone else finishing a sentence is kept
         self.assertEqual(
-            assign([Unit(1, 2, "It is "), Unit(5, 6, "blue.")], lines),
+            turns([Unit(1, 2, "It is "), Unit(5, 6, "blue.")], lines),
             [[0, 1, "It is"], [1, 5, "blue."]],
         )
-        self.assertEqual(assign(said[:1], []), [[0, 0, "Are"]])
+        self.assertEqual(turns(said[:1], []), [[0, 0, "Are"]])
         self.assertEqual(assign([], lines), [])
 
     def test_render(self):
-        turns = [[3, 0, "Hi."], [1, 3661, "Hello."], [None, 3700, "Failed"], [3, 3800, "Bye."]]
+        turns = [
+            (speaker, [Unit(start, start + 1, text)])
+            for speaker, start, text in (
+                (3, 0, "Hi."),
+                (1, 3661, "Hello."),
+                (None, 3700, "Failed"),
+                (3, 3800, "Bye."),
+            )
+        ]
         self.assertEqual(
-            render(turns, ["Anna"]),
+            render_text(name_speakers(turns, ["Anna"])),
             "[0:00:00] Anna: Hi.\n\n[1:01:01] Speaker 2: Hello.\n\n"
             "[1:01:40] !: Failed\n\n[1:03:20] Anna: Bye.\n",
         )
         self.assertEqual(clock(59.9), "0:00:59")
+
+    def test_subtitles(self):
+        turns = [
+            ("A<B", [Unit(0.5, 1, "R&D "), Unit(1, 1.9996, "now?")]),
+            ("Bo", [Unit(1.8, 2, "Yes. "), Unit(5, 5.1, "No.")]),
+        ]
+        self.assertEqual(
+            render_subtitles(turns, False),
+            "1\n00:00:00,500 --> 00:00:01,800\nA<B: R&D now?\n\n"
+            "2\n00:00:01,800 --> 00:00:02,800\nBo: Yes.\n\n"
+            "3\n00:00:05,000 --> 00:00:06,000\nNo.\n",
+        )
+        self.assertEqual(
+            render_subtitles(turns, True).split("\n\n")[:2],
+            ["WEBVTT", "1\n00:00:00.500 --> 00:00:01.800\n<v AB>R&amp;D now?"],
+        )
+        self.assertEqual(render_subtitles([], False), "")
+
+    def test_subtitles_long(self):
+        # A model that only gives times for a long segment
+        text = " ".join(f"word{n}" for n in range(100))
+        cues = render_subtitles([("Anna", [Unit(10, 60, text)])], False).split("\n\n")
+        shown = []
+        previous = "00:00:10,000"
+        for cue in cues:
+            _, times, *lines = cue.strip().split("\n")
+            start, end = times.split(" --> ")
+            self.assertEqual(start, previous)
+            self.assertLess(start, end)
+            previous = end
+            self.assertLessEqual(len(lines), 2)
+            self.assertLessEqual(max(map(len, lines)), 42)
+            shown += lines
+        self.assertEqual(" ".join(shown), "Anna: " + text)
+        self.assertEqual(previous, "00:01:00,000")
 
     def test_wav(self):
         samples = array.array("h", [1, -2, 300])
