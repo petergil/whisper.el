@@ -250,6 +250,68 @@ with the request and returns the body.  Return the requests it got, last first."
         (should (string-search "Couldn't find no-such-program"
                                (whisper-test--error #'whisper-test--transcribe)))))))
 
+(ert-deftest whisper-test-subprocess-error ()
+  (dolist (whispercpp '(nil t))
+    (whisper-test--with-env
+      (let ((whisper-server-mode nil)
+            (whisper-install-whispercpp nil))
+        (cl-letf (((symbol-function 'whisper--using-whispercpp-p) (lambda () whispercpp))
+                  ((symbol-function 'whisper-command)
+                   (lambda (_file)
+                     (list "sh" "-c" "echo 'No model' >&2; echo 'whisper_print_progress_callback: progress = 5%' >&2; exit 3"))))
+          (should (equal (whisper-test--error #'whisper-test--transcribe)
+                         "Transcribing failed: No model")))
+        (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("false"))))
+          (should (equal (whisper-test--error #'whisper-test--transcribe)
+                         "Transcribing failed: exited with code 1")))
+        (should-not (get-buffer whisper--stderr-buffer-name))
+        (should-not global-mode-string)))))
+
+(ert-deftest whisper-test-api-key-hidden ()
+  "Other users can see the arguments of processes."
+  (whisper-test--with-env
+    (whisper-test--serve
+     nil nil
+     (lambda (url)
+       (let ((whisper-openai-api-baseurl url))
+         (with-temp-buffer
+           (whisper-run whisper--temp-file)
+           (let ((command (process-command whisper--transcribing-process)))
+             (should (member "curl" command))
+             (should-not (cl-some (lambda (argument) (string-search "secret" argument)) command)))
+           (kill-process whisper--transcribing-process)
+           (whisper-test--wait)))))))
+
+(ert-deftest whisper-test-install-failed ()
+  "Only what is unfinished is deleted."
+  (pcase-dolist (`(,step . ,left)
+                 '((download "ggml-base-q5_0.bin" "ggml-small.bin" "whisper-cli")
+                   (quantize "ggml-base.bin" "ggml-small.bin" "whisper-cli")
+                   (build)))
+    (dolist (status '("interrupt\n" "exited abnormally with code 1\n"))
+      (let* ((whisper-install-directory (file-name-as-directory (make-temp-file "whisper-test-" t)))
+             (whisper-install-whispercpp t)
+             (whisper-model "base")
+             (whisper-quantize "q5_0")
+             (whisper--install-path nil)
+             (whisper--install-step step)
+             (whisper--compilation-buffer (generate-new-buffer "whisper-test"))
+             (base (concat whisper-install-directory "whisper.cpp/")))
+        (unwind-protect
+            (save-window-excursion
+              (dolist (file '("build/bin/whisper-cli" "models/ggml-small.bin"
+                              "models/ggml-base.bin" "models/ggml-base-q5_0.bin"))
+                (make-directory (file-name-directory (concat base file)) t)
+                (write-region "" nil (concat base file) nil 'silent))
+              (whisper--check-install-and-run whisper--compilation-buffer status)
+              (should (equal (sort (mapcar #'file-name-nondirectory
+                                           (directory-files-recursively
+                                            whisper-install-directory ""))
+                                   #'string<)
+                             left)))
+          (kill-buffer whisper--compilation-buffer)
+          (delete-directory whisper-install-directory t))))))
+
 (ert-deftest whisper-test-command ()
   (let ((whisper--install-path "/w/")
         (whisper-install-directory "/")
@@ -472,6 +534,7 @@ with the request and returns the body.  Return the requests it got, last first."
                     (progn (whisper--check-model-consistency) t)
                   (error nil)))))
     (should (ok-p "base" "auto"))
+    (should (ok-p "base" "haw"))
     (should (ok-p "base.en" "en"))
     (should (ok-p "large-v3-turbo" "sv" "q5_0"))
     (should-not (ok-p "base.en" "sv"))
@@ -1034,7 +1097,7 @@ COMMAND is what to start it with instead of `whisper-run'.  Return the text."
       ;; Never overwritten
       (should (equal (whisper-test--record "echo more" file) (format "[%s-1: MORE]" stamp)))
       ;; Kept if there is no text
-      (should (equal (whisper-test--record "exit 1" file) "[]"))
+      (should-error (whisper-test--record "exit 1" file))
       (should (equal (whisper-test--record "true" file) "[]"))
       (should (equal (directory-files directory nil "wav")
                      (sort (mapcar (lambda (end) (concat stamp end ".wav")) '("" "-1" "-2" "-3"))

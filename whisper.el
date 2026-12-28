@@ -393,6 +393,9 @@ This hook will be run in the original buffer the text was just inserted."
 It is also nil once it has been inserted.")
 (defvar whisper--compilation-buffer nil)
 
+(defvar whisper--install-step nil
+  "What `whisper--compilation-buffer' is for: `build', `download' or `quantize'.")
+
 (defvar whisper--recording-process nil)
 (defvar whisper--transcribing-process nil)
 (defvar whisper--server-process nil)
@@ -562,8 +565,13 @@ Depending on the COMMAND we either show the indicator or hide it."
         (setq whisper--progress-level "0")))
     (force-mode-line-update t)))
 
-(defun whisper--get-whispercpp-progress (_process output)
-  "Notify user of transcription progress by parsing whisper.cpp OUTPUT."
+(defun whisper--get-whispercpp-progress (process output)
+  "Notify user of transcription progress by parsing whisper.cpp OUTPUT.
+It is also kept in the buffer of PROCESS, for error messages."
+  (when (buffer-live-p (process-buffer process))
+    (with-current-buffer (process-buffer process)
+      (goto-char (point-max))
+      (insert output)))
   (let ((marker "whisper_print_progress_callback: progress ="))
     (when (string-match (rx-to-string `(seq bol ,marker (* blank) (group (+ digit)) "%")) output)
       (setq whisper--progress-level (match-string 1 output))
@@ -829,14 +837,11 @@ Otherwise keep it in LIVE until the end."
                        (whisper--request (whisper--live-file live)
                                          (or split whisper-segment-timestamps))))
             (setf (whisper--live-process live)
-                  (make-process
+                  (whisper--start-curl
+                   `("-s" "-m" "60" ,url ,@(mapcan (lambda (p) (list "-F" p)) params))
+                   headers
                    :name "whisper-live"
-                   :command `("curl" "-s" "-m" "60" ,url
-                              ,@(mapcan (lambda (h) (list "-H" h)) headers)
-                              ,@(mapcan (lambda (p) (list "-F" p)) params))
                    :buffer (generate-new-buffer " *whisper-live*")
-                   :connection-type 'pipe
-                   :coding 'utf-8
                    :noquery t
                    :sentinel
                    (lambda (process _event)
@@ -1278,17 +1283,30 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
               (match-string-no-properties 0))))
         (format "curl exited with code %d" exit-code))))
 
+(defun whisper--start-curl (arguments headers &rest options)
+  "Start curl with ARGUMENTS and HEADERS, and return the process.
+OPTIONS are for `make-process'."
+  (let ((process (apply #'make-process
+                        ;; Other users can see arguments, and one of the headers
+                        ;; can have an API key
+                        :command `("curl" "-H" "@-" ,@arguments)
+                        :connection-type 'pipe
+                        :coding 'utf-8
+                        options)))
+    ;; Unless it has already failed, which its sentinel handles
+    (ignore-errors
+      (process-send-string process (mapconcat (lambda (header) (concat header "\n")) headers ""))
+      (process-send-eof process))
+    process))
+
 (defun whisper--process-curl-request (url headers params)
   "Make curl request to URL with HEADERS and PARAMS and process response."
-  (make-process
+  (whisper--start-curl
+   `("-sS" ,url ,@(mapcan (lambda (p) (list "-F" p)) params))
+   headers
    :name "whisper-curl"
-   :command `("curl" "-sS"
-              ,url
-              ,@(mapcan (lambda (h) (list "-H" h)) headers)
-              ,@(mapcan (lambda (p) (list "-F" p)) params))
    :buffer (get-buffer-create whisper--stdout-buffer-name)
    :stderr (get-buffer-create whisper--stderr-buffer-name)
-   :coding 'utf-8
    :sentinel (lambda (process event)
                (unwind-protect
                    (cond
@@ -1353,6 +1371,23 @@ When SKIP-START is non-nil, do not attempt to start a local server."
         (apply #'whisper--process-curl-request
                (whisper--request whisper--temp-file whisper-segment-timestamps))))
 
+(defun whisper--command-error-message (exit-code)
+  "Return the last messages of the command that failed with EXIT-CODE."
+  (let* ((stderr (get-buffer whisper--stderr-buffer-name))
+         (process (and stderr (get-buffer-process stderr))))
+    ;; Its last output may still be pending
+    (when process
+      (while (accept-process-output process 0.1)))
+    (let ((lines (when stderr
+                   (cl-remove-if (lambda (line)
+                                   (or (string-blank-p line)
+                                       (string-prefix-p "whisper_print_progress" line)
+                                       (string-match-p "\\`Process .* finished\\'" line)))
+                                 (split-string (with-current-buffer stderr (buffer-string)) "\n")))))
+      (if lines
+          (string-join (last lines 3) "\n")
+        (format "exited with code %d" exit-code)))))
+
 (defun whisper--transcribe-via-subprocess ()
   "Transcribe audio using local subprocess."
   (message "[-] Transcribing/Translating audio")
@@ -1367,14 +1402,22 @@ When SKIP-START is non-nil, do not attempt to start a local server."
          :stderr (if (and whisper-show-progress-in-mode-line whisper--using-whispercpp)
                      (make-pipe-process
                       :name "whisper-stderr"
+                      :buffer (get-buffer-create whisper--stderr-buffer-name)
+                      :noquery t
                       :filter #'whisper--get-whispercpp-progress)
                    (get-buffer-create whisper--stderr-buffer-name))
          :coding 'utf-8
-         :sentinel (lambda (_process event)
+         :sentinel (lambda (process event)
                      (unwind-protect
-                         (when (and (get-buffer whisper--stdout-buffer-name)
-                                    (string-equal "finished\n" event))
-                           (whisper--handle-transcription-output #'whisper--pre-process-text-output))
+                         (cond
+                          ;; Status is `signal' when user cancels, which isn't an error
+                          ((and (eq (process-status process) 'exit)
+                                (/= (process-exit-status process) 0))
+                           (error "Transcribing failed: %s"
+                                  (whisper--command-error-message (process-exit-status process))))
+                          ((and (get-buffer whisper--stdout-buffer-name)
+                                (string-equal "finished\n" event))
+                           (whisper--handle-transcription-output #'whisper--pre-process-text-output)))
                        (whisper--cleanup-transcription))))))
 
 (defun whisper--transcribe-audio ()
@@ -1398,7 +1441,7 @@ When SKIP-START is non-nil, do not attempt to start a local server."
     (error "Use generic model (non .en version) for non-English languages"))
 
   (unless (or (= 2 (length whisper-language))
-              (string-equal "auto" whisper-language))
+              (rassoc whisper-language whisper--languages))
     (error (concat "Unknown language shortcode. If unsure use 'auto'. For full list, see: "
                    "https://github.com/ggerganov/whisper.cpp/blob/master/whisper.cpp")))
 
@@ -1422,6 +1465,19 @@ When SKIP-START is non-nil, do not attempt to start a local server."
                "whisper.cpp/"))
         (name (if quantized (concat whisper-model "-" whisper-quantize) whisper-model)))
     (concat base "models/ggml-" name ".bin")))
+
+(defun whisper--clean-up-install (base)
+  "Delete what `whisper--install-step' left unfinished in BASE, but nothing else."
+  (pcase whisper--install-step
+    ('build
+     (when (and (not (eq whisper-install-whispercpp 'manual))
+                ;; double check to be sure before cleaning up
+                (file-directory-p base)
+                (string-suffix-p "/whisper.cpp/" base))
+       (delete-directory base t)))
+    ;; Partial files would be taken for models
+    ('download (delete-file (whisper--model-file nil)))
+    ('quantize (delete-file (whisper--model-file t)))))
 
 (defun whisper--check-install-and-run (buffer status)
   "Run whisper after ensuring installation correctness.
@@ -1496,6 +1552,7 @@ escapes me right now, to get let bindings work like synchronous code."
                     "CLICOLOR=0 cmake --build build -j --config Release")))
               (setq whisper--compilation-buffer (get-buffer-create whisper--compilation-buffer-name))
               (add-hook 'compilation-finish-functions #'whisper--check-install-and-run)
+              (setq whisper--install-step 'build)
               (compile make-commands)
               (throw 'early-return nil))
           (error "Needs whisper.cpp to be installed")))
@@ -1510,6 +1567,7 @@ escapes me right now, to get let bindings work like synchronous code."
                     "models/download-ggml-model.sh " whisper-model)))
               (setq whisper--compilation-buffer (get-buffer-create whisper--compilation-buffer-name))
               (add-hook 'compilation-finish-functions #'whisper--check-install-and-run)
+              (setq whisper--install-step 'download)
               (compile make-commands)
               (throw 'early-return nil))
           (error "Needs speech recognition model to run whisper")))
@@ -1527,6 +1585,7 @@ escapes me right now, to get let bindings work like synchronous code."
                     "./build/bin/quantize " (whisper--model-file nil) " " (whisper--model-file t) " " whisper-quantize)))
               (setq whisper--compilation-buffer (get-buffer-create whisper--compilation-buffer-name))
               (add-hook 'compilation-finish-functions #'whisper--check-install-and-run)
+              (setq whisper--install-step 'quantize)
               (compile make-commands)
               (throw 'early-return nil))
           (let ((quantize-command
@@ -1536,27 +1595,16 @@ escapes me right now, to get let bindings work like synchronous code."
             (shell-command quantize-command)
             (throw 'early-return nil))))
 
-      (when (string-equal "interrupt\n" status)
-        ;; double check to be sure before cleaning up
-        (when (and (file-directory-p base) (string-suffix-p "/whisper.cpp/" base))
-          (if (file-exists-p (concat base "build/bin/" bin-name))
-              ;; model download interrupted probably, should delete partial file
-              (progn
-                (message "Download interrupted, cleaning up.")
-                (delete-file (concat base "models/" "ggml-" whisper-model ".bin")))
-            ;; otherwise whisper.cpp compilation got interrupted
-            (message "Installation interrupted, cleaning up.")
-            (unless (eq whisper-install-whispercpp 'manual)
-              (delete-directory whisper--install-path t))))
-        (throw 'early-return nil))
-
-      (when (string-prefix-p "exited abnormally with code" status)
-        (if (eq whisper-install-whispercpp 'manual)
-            (message "Compilation exited abnormally, but not deleting directory because installation is manual.")
-          (progn
-            (delete-directory whisper--install-path t)
-            (message "Couldn't compile whisper.cpp. Check that you have Git, a C++ compiler and CMake installed.")))
-        (display-buffer whisper--compilation-buffer)
+      (when (or (string-equal "interrupt\n" status)
+                (string-prefix-p "exited abnormally with code" status))
+        (whisper--clean-up-install base)
+        (if (string-equal "interrupt\n" status)
+            (message "Installation interrupted, cleaned up.")
+          (message (pcase whisper--install-step
+                     ('download "Couldn't download the model.")
+                     ('quantize "Couldn't quantize the model.")
+                     (_ "Couldn't compile whisper.cpp. Check that you have Git, a C++ compiler and CMake installed.")))
+          (display-buffer whisper--compilation-buffer))
         (throw 'early-return nil))
 
       (when (string-equal "finished\n" status)
