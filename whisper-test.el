@@ -260,6 +260,19 @@ with the request and returns the body.  Return the requests it got, last first."
         (should-not (get-buffer whisper--stderr-buffer-name))
         (should-not global-mode-string)))))
 
+(ert-deftest whisper-test-stderr-still-open ()
+  "There is no question about killing the buffer for messages."
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp nil)
+          asked)
+      (cl-letf (((symbol-function 'whisper-command)
+                 (lambda (_file) '("sh" "-c" "sleep 1 >/dev/null & echo hello")))
+                ((symbol-function 'yes-or-no-p) (lambda (_prompt) (setq asked t))))
+        (should (equal (car (whisper-test--transcribe)) "[hello]")))
+      (should-not asked)
+      (should-not (get-buffer whisper--stderr-buffer-name)))))
+
 (ert-deftest whisper-test-api-key-hidden ()
   "Other users can see the arguments of processes."
   (whisper-test--with-env

@@ -1011,7 +1011,11 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
     (set-marker (whisper--session-end-marker whisper--session) nil)
     (setq whisper--session nil))
   (when (get-buffer whisper--stdout-buffer-name) (kill-buffer whisper--stdout-buffer-name))
-  (when (get-buffer whisper--stderr-buffer-name) (kill-buffer whisper--stderr-buffer-name))
+  (when-let* ((buffer (get-buffer whisper--stderr-buffer-name)))
+    ;; Its pipe may still be open, which Emacs would ask about
+    (when-let* ((process (get-buffer-process buffer)))
+      (set-process-query-on-exit-flag process nil))
+    (kill-buffer buffer))
   (whisper--setup-mode-line :hide 'transcribing)
   ;; Clear our progress message, but not one about the result
   (when (string-prefix-p "[-] " (or (current-message) ""))
