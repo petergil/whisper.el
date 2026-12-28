@@ -293,6 +293,18 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
                      (whisper-test--error (lambda () (whisper-run file) (whisper-test--wait))))))
         (delete-file file)))))
 
+(ert-deftest whisper-test-replay ()
+  (whisper-test--with-env
+    (let (command)
+      (cl-letf (((symbol-function 'executable-find) #'always)
+                ((symbol-function 'start-process)
+                 (lambda (_name _buffer &rest args) (setq command args))))
+        (whisper-replay)
+        (should (equal (car command) "ffplay"))
+        (should (equal (car (last command)) whisper--temp-file))
+        (let ((whisper--temp-file "/nonexistent.wav"))
+          (should-error (whisper-replay)))))))
+
 ;;;; Output
 
 (defun whisper-test--parse (json)

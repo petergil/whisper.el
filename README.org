@@ -45,6 +45,8 @@ Additionally, =whisper-select-language= function lets you set your language inte
 
 _Note for MacOS users_: If whisper.el is failing silently, it might be because Emacs doesn't have the permission to use the Mic. Follow one of the [[https://github.com/natrys/whisper.el/wiki/MacOS-Configuration#grant-emacs-permission-to-use-mic][recipes]] in wiki to grant it explicitly.
 
+If the transcription is not what you expected, =whisper-replay= plays the last recording (using =ffplay=, which is part of FFmpeg), so that you can check your microphone.
+
 *** Variables
 
 - =whisper-install-directory=: Location where whisper.cpp will be installed. Default is =~/.emacs.d/.cache/=.

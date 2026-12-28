@@ -1019,6 +1019,17 @@ This is a dwim function that does different things depending on current state:
   (let ((current-prefix-arg '(4)))
     (call-interactively #'whisper-run)))
 
+;;;###autoload
+(defun whisper-replay ()
+  "Play the last recording, for example to check that the microphone works."
+  (interactive)
+  (unless (executable-find "ffplay")
+    (error "Needs ffplay, which is part of FFmpeg, to play recordings"))
+  (unless (file-exists-p whisper--temp-file)
+    (error "There is no recording to play"))
+  (start-process "whisper-replay" nil "ffplay" "-nodisp" "-autoexit"
+                 "-loglevel" "error" whisper--temp-file))
+
 (defun whisper--complete-languages ()
   "Returns completion function for interactive language change."
   (let ((completions (mapcar #'car whisper--languages)))
