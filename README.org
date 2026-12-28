@@ -253,9 +253,9 @@ You don't necessarily have to use OpenAI service. Whisper is served by other pro
 
 *** Development
 
-- =make test= runs the tests. They need =curl= and Python, but neither whisper.cpp nor a microphone. The one tagged =:integration= uses a live [[https://lemonade-server.ai][lemonade]] server on =localhost:13305=, and is skipped if that, the model or =espeak-ng= is missing.
+- =make test= runs the tests, those for Emacs split over 16 processes with =scripts/run-tests.sh=, or e.g. 4 with =make test SHARDS=4=. Tests that take more than about 0.3 seconds should have the tag =:slow=, to be spread evenly. They need =curl= and Python, but neither whisper.cpp nor a microphone. The one tagged =:integration= uses a live [[https://lemonade-server.ai][lemonade]] server on =localhost:13305=, and is skipped if that, the model or =espeak-ng= is missing.
 - =make coverage= shows which lines the tests do not run.
-- =make lint= checks the git hook with shellcheck, the Emacs Lisp files with the byte compiler and checkdoc, and the Python files with [[https://docs.astral.sh/ruff/][Ruff]].
+- =make lint= checks the shell script and git hook with shellcheck, the Emacs Lisp files with the byte compiler and checkdoc, and the Python files with [[https://docs.astral.sh/ruff/][Ruff]].
 - =make format= formats the Python files with Ruff, which =make lint= checks for.
 - =make install-hooks= makes git run both lint and tests before each commit, on what is staged. Skip that for one commit with =git commit --no-verify=.
 

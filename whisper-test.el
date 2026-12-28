@@ -401,6 +401,7 @@ with the request and returns the body.  Return the requests it got, last first."
 
 (ert-deftest whisper-test-no-output ()
   "Getting no text is not an error, and the message about it stays visible."
+  :tags '(:slow)
   (whisper-test--with-env
     (let* ((whisper-server-mode nil)
            (whisper-install-whispercpp nil)
@@ -685,6 +686,7 @@ Return a list of the resulting text and the requests, first first."
       (accept-process-output nil 0.02))))
 
 (ert-deftest whisper-test-live-preview ()
+  :tags '(:slow)
   (whisper-test--with-env
     (pcase-let* ((shown nil)
                  (show (symbol-function 'whisper--live-show))
@@ -708,6 +710,7 @@ Return a list of the resulting text and the requests, first first."
       (should-not (cl-some (lambda (request) (string-search "verbose_json" request)) requests)))))
 
 (ert-deftest whisper-test-live-preview-split ()
+  :tags '(:slow)
   (whisper-test--with-env
     (let* ((whisper-live-preview-split 5)
            (whisper-segment-timestamps t)
@@ -742,6 +745,7 @@ Return a list of the resulting text and the requests, first first."
      :segments [(:text ,first :start 1 :end 3) (:text ,second :start 3.2 :end 6)])))
 
 (ert-deftest whisper-test-live-preview-split-cursor ()
+  :tags '(:slow)
   (whisper-test--with-env
     (let ((whisper-live-preview-split 5)
           (audio (whisper-test--audio '(3 100) '(0.2 0) '(3 101))))
@@ -807,6 +811,7 @@ Return a list of the resulting text and the requests, first first."
 
 (ert-deftest whisper-test-live-preview-old-recording ()
   "The previous recording, in the same file, is not shown."
+  :tags '(:slow)
   (whisper-test--with-env
     (let ((old (whisper-test--audio '(2 7)))
           (new (whisper-test--audio '(2 9)))
@@ -882,6 +887,7 @@ Return a list of the resulting text and the requests, first first."
   (accept-process-output nil 0.02))
 
 (ert-deftest whisper-test-voice-run ()
+  :tags '(:slow)
   (dolist (case '(("en" " Do it.\n" t) ("en" "do, IT!" t) ("sv" "Ångra det." t) ("auto" "ångra det" t)
                   ("sv" "do it" nil) ("en" "please do it" nil) ("en" "..." nil)))
     (pcase-let ((`(,language ,said ,runs) case))
@@ -894,6 +900,7 @@ Return a list of the resulting text and the requests, first first."
           (should (equal (buffer-string) "")))))))
 
 (ert-deftest whisper-test-voice-asks ()
+  :tags '(:slow)
   (dolist (answer '(t nil))
     ;; When only close to a phrase
     (whisper-test--with-voice "Do at."
@@ -954,6 +961,7 @@ Return a list of the resulting text and the requests, first first."
     (should (= (point) 1))))
 
 (ert-deftest whisper-test-voice-live-preview ()
+  :tags '(:slow)
   (whisper-test--with-voice ""
     (pcase-dolist (`(,first ,preview ,during ,runs)
                    ;; What is there during recording, and what has been run
@@ -1088,6 +1096,7 @@ Return a list of the resulting text and the requests, first first."
 
 (ert-deftest whisper-test-settings-during-recording ()
   "Settings are remembered if bound, and can otherwise be changed."
+  :tags '(:slow)
   (pcase-dolist (`(,bound ,expected) '((t "sv") (nil "fi")))
     (whisper-test--with-env
       (let* ((default (default-toplevel-value 'whisper-language))
@@ -1204,6 +1213,7 @@ COMMAND is what to start it with instead of `whisper-run'.  Return the text."
           (setq buffer-file-name nil))))))
 
 (ert-deftest whisper-test-save-recordings-live-preview ()
+  :tags '(:slow)
   (dolist (function '(nil whisper-voice-dictated))
     (whisper-test--with-saving
       (let* ((whisper-live-preview-split 5)
@@ -1270,6 +1280,7 @@ Return the text of the buffer, if it still exists, and any error."
       (kill-buffer buffer))))
 
 (ert-deftest whisper-test-rescue ()
+  :tags '(:slow)
   (dolist (during (list #'kill-buffer
                         (lambda () (setq buffer-read-only t))
                         (lambda ()
@@ -1286,6 +1297,7 @@ Return the text of the buffer, if it still exists, and any error."
     (should-not (whisper-test--rescued))))
 
 (ert-deftest whisper-test-narrowed ()
+  :tags '(:slow)
   (dolist (function '(nil whisper-voice-dictated))
     (whisper-test--with-env
       (let ((whisper-text-function function))
@@ -1312,6 +1324,7 @@ Return the text of the buffer, if it still exists, and any error."
 
 (ert-deftest whisper-test-nothing-recorded ()
   "The previous recording is not used if there is no new one."
+  :tags '(:slow)
   (dolist (script '("trap 'exit 255' INT; while :; do sleep 0.02; done" "sleep 30"))
     (whisper-test--with-saving
       (let ((whisper-server-mode nil)
@@ -1350,10 +1363,13 @@ Return the text of the buffer, if it still exists, and any error."
   (whisper-test--with-env
     (let ((whisper-server-mode nil)
           (whisper-install-whispercpp nil))
-      (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("echo" "hello")))
+      (cl-letf (((symbol-function 'whisper-command)
+                 ;; Not finished before it is asked about
+                 (lambda (_file) '("sh" "-c" "sleep 0.2; echo hello")))
                 ((symbol-function 'yes-or-no-p) (lambda (_prompt) (whisper-test--wait) t)))
         (with-temp-buffer
           (whisper-run whisper--temp-file)
+          (should (whisper-transcribing-p))
           (whisper-stop)
           (should (equal (buffer-string) "hello")))))))
 
@@ -1436,6 +1452,7 @@ Return the text of the buffer, if it still exists, and any error."
         (should-not (member "--url" lines))))))
 
 (ert-deftest whisper-test-transcribe-overwrite ()
+  :tags '(:slow)
   (whisper-test--with-transcribe "sleep 0.2; echo new"
     (let ((output (concat directory "a recording.txt")))
       (write-region "old" nil output nil 'silent)
@@ -1454,6 +1471,7 @@ Return the text of the buffer, if it still exists, and any error."
       (should (equal (whisper-test--contents (concat directory "a recording-1.txt")) "new\n")))))
 
 (ert-deftest whisper-test-transcribe-again ()
+  :tags '(:slow)
   (whisper-test--with-transcribe "sleep 0.1; echo $$"
     (let ((output (concat directory "a recording.txt"))
           asked)
@@ -1537,7 +1555,7 @@ Return the text of the buffer, if it still exists, and any error."
 ;;;; Live server
 
 (ert-deftest whisper-test-lemonade ()
-  :tags '(:integration)
+  :tags '(:integration :slow)
   (let ((url "http://localhost:13305/")
         (model "cohere-transcribe2-nano-FLM"))
     (skip-unless (executable-find "espeak-ng"))

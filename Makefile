@@ -2,14 +2,15 @@ EMACS ?= emacs
 SHELLCHECK ?= shellcheck
 PYTHON ?= python3
 RUFF ?= ruff
+# Number of processes to split the Emacs tests over; empty for the default
+SHARDS ?=
 
 .PHONY: test test-emacs test-python coverage lint lint-shellcheck lint-emacs lint-python format pre-commit install-hooks fixup
 
 test: test-emacs test-python
 
 test-emacs:
-	$(EMACS) -Q --batch --eval '(setq load-prefer-newer t)' -L . \
-		-l whisper-test.el -f ert-run-tests-batch-and-exit
+	EMACS="$(EMACS)" scripts/run-tests.sh $(SHARDS)
 
 test-python:
 	$(PYTHON) -B scripts/test_whisper_meeting.py
@@ -22,7 +23,7 @@ coverage:
 lint: lint-shellcheck lint-emacs lint-python
 
 lint-shellcheck:
-	$(SHELLCHECK) .hooks/*
+	$(SHELLCHECK) scripts/*.sh .hooks/*
 
 lint-emacs:
 	$(EMACS) -Q --batch -L . -l scripts/lint.el *.el scripts/*.el
