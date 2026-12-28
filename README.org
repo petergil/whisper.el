@@ -122,6 +122,8 @@ The text comes from an OpenAI compatible server that can give the times of words
 
 With =--format srt= or =--format vtt=, it makes subtitles instead. Their times are best with a model that gives times for words; otherwise they are estimated within each sentence.
 
+With =--no-speakers=, it does not find out who speaks, for example for subtitles of a video with one person.
+
 =--names= are in the order people first speak. If different people are taken for one, try a lower =--threshold=, and if one person is taken for several, a higher one. Expect some mistakes, mostly in short remarks and when people talk at the same time.
 
 *** Note on recording quality

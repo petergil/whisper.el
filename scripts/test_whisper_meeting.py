@@ -12,9 +12,11 @@ from whisper_meeting import (
     clock,
     join,
     name_speakers,
+    paragraphs,
     render_subtitles,
     render_text,
     speaker_in,
+    split_quiet,
     split_times,
     units,
     wav,
@@ -43,6 +45,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(
             split_times([Line(0, 25, 0), Line(23, 60, 1)], 60, 30), [(0, 24), (24, 60)]
         )
+
+    def test_split_quiet(self):
+        loud, quiet = array.array("h", [900, -900]), array.array("h", [5, -5])
+        samples = loud * (8000 * 25) + quiet * 8000 + loud * (8000 * 24)
+        (first, second) = split_quiet(samples, 30)
+        self.assertTrue(25 < first[1] < 26)
+        self.assertEqual((first[0], second), (0, (first[1], 50)))
+        parts = split_quiet(loud * (8000 * 100), 30)
+        self.assertEqual(parts[-1][1], 100)
+        self.assertTrue(all(0 < end - start <= 30 for start, end in parts))
+        self.assertEqual([a[1] for a in parts[:-1]], [b[0] for b in parts[1:]])
+        self.assertEqual(split_quiet(array.array("h"), 30), [(0, 0)])
+
+    def test_no_speakers(self):
+        said = [Unit(n * 10, n * 10 + 9, f"{n}. " if n % 2 else f"{n} ") for n in range(8)]
+        turns = name_speakers(paragraphs(said), ["Anna"])
+        self.assertEqual(render_text(turns), "[0:00:00] 0 1. 2 3.\n\n[0:00:40] 4 5. 6 7.\n")
+        self.assertIn("\n0\n", render_subtitles(turns, False))
+        self.assertNotIn("<v", render_subtitles(turns, True))
 
     def test_units(self):
         response = {

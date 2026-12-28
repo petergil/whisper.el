@@ -127,6 +127,27 @@ def split_times(lines, duration, longest):
     return parts
 
 
+def split_quiet(samples, longest):
+    """Return (start, end) times that cover SAMPLES, split where they are quiet.
+
+    They are at most LONGEST seconds.  This is for when there are no lines to use.
+    """
+    duration = len(samples) / RATE
+    size = RATE // 5
+    parts, start = [], 0
+    while duration - start > longest:
+        first, last = int((start + longest * 0.6) * RATE), int((start + longest) * RATE) - size
+        # Every eighth sample is enough to tell
+        quietest = min(
+            range(first, last + 1, size // 4),
+            key=lambda at: sum(map(abs, samples[at : at + size : 8])),
+        )
+        end = (quietest + size / 2) / RATE
+        parts.append((start, end))
+        start = end
+    return [*parts, (start, duration)]
+
+
 def wav(samples):
     """Return SAMPLES as the contents of a WAV file."""
     if sys.byteorder == "big":
@@ -242,6 +263,21 @@ def assign(all_units, lines):
     return [(speaker, said) for speaker, said in turns if join(said)]
 
 
+def paragraphs(all_units, seconds=30):
+    """Return ALL_UNITS as turns without a speaker, of whole sentences.
+
+    Each is at least about SECONDS long.
+    """
+    result = []
+    for unit in all_units:
+        if not result or (
+            unit.start - result[-1][0].start > seconds and SENTENCE_END.search(result[-1][-1].text)
+        ):
+            result.append([])
+        result[-1].append(unit)
+    return [("", said) for said in result if join(said)]
+
+
 def join(said):
     """Return the text of the units SAID, with normal spaces."""
     return " ".join("".join(unit.text for unit in said).split())
@@ -261,6 +297,8 @@ def name_speakers(turns, names):
     for speaker, said in turns:
         if speaker is None:
             name = "!"
+        elif speaker == "":
+            name = ""
         else:
             number = order.setdefault(speaker, len(order))
             name = names[number] if number < len(names) else f"Speaker {number + 1}"
@@ -270,7 +308,10 @@ def name_speakers(turns, names):
 
 def render_text(turns):
     """Return TURNS, with names, as text."""
-    return "\n".join(f"[{clock(said[0].start)}] {name}: {join(said)}\n" for name, said in turns)
+    return "\n".join(
+        f"[{clock(said[0].start)}] {name + ': ' if name else ''}{join(said)}\n"
+        for name, said in turns
+    )
 
 
 def words(said):
@@ -322,14 +363,14 @@ def render_subtitles(turns, vtt):
 
     cues = []
     for name, said in turns:
-        prefix = "" if vtt else f"{name}: "
+        prefix = "" if vtt or not name else f"{name}: "
         for index, part in enumerate(subtitles(said, len(prefix))):
             text = (prefix if index == 0 else "") + join(part)
             lines = "\n".join(textwrap.wrap(text, SUBTITLE_WIDTH))
             if vtt:
                 lines = lines.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                 safe = re.sub(r"[&<>]", "", name)
-                lines = f"<v {safe}>{lines}"
+                lines = f"<v {safe}>{lines}" if safe else lines
             cues.append([part[0].start, part[-1].end, lines])
     result = ["WEBVTT\n"] if vtt else []
     previous = 0
@@ -363,6 +404,11 @@ def main():
         help="text, or subtitles as SRT or WebVTT (%(default)s)",
     )
     parser.add_argument(
+        "--no-speakers",
+        action="store_true",
+        help="do not find out who speaks, which does not need moonshine-voice",
+    )
+    parser.add_argument(
         "--names",
         default="",
         metavar="A,B,...",
@@ -393,12 +439,19 @@ def main():
 
     samples = read_audio(args.file)
     duration = len(samples) / RATE
-    print(f"Finding speakers in {clock(duration)} of audio...", file=sys.stderr)
-    lines = find_speakers(samples, args.threshold)
-    print(f"Found {len({line.speaker for line in lines})} speakers", file=sys.stderr)
+    if args.no_speakers:
+        parts = split_quiet(samples, args.part)
+    else:
+        print(f"Finding speakers in {clock(duration)} of audio...", file=sys.stderr)
+        lines = find_speakers(samples, args.threshold)
+        print(f"Found {len({line.speaker for line in lines})} speakers", file=sys.stderr)
+        parts = split_times(lines, duration, args.part)
+
+    def finish(said):
+        return paragraphs(said) if args.no_speakers else assign(said, lines)
 
     turns, pending, failed = [], [], False
-    for start, end in split_times(lines, duration, args.part):
+    for start, end in parts:
         print(f"Transcribing {clock(start)} of {clock(duration)}", file=sys.stderr)
         part = samples[int(start * RATE) : int(end * RATE)]
         try:
@@ -409,10 +462,10 @@ def main():
         except (OSError, ValueError) as error:
             print(f"Failed: {error}", file=sys.stderr)
             failed = True
-            turns += assign(pending, lines)
+            turns += finish(pending)
             pending = []
             turns.append((None, [Unit(start, end, f"Could not transcribe until {clock(end)}")]))
-    turns += assign(pending, lines)
+    turns += finish(pending)
     names = [name.strip() for name in args.names.split(",") if name.strip()]
     turns = name_speakers(turns, names)
     if args.format == "text":
