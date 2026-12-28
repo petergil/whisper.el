@@ -29,6 +29,7 @@
 ;; From whisper.el, which cannot be required here as it requires this
 (declare-function whisper--add-prefix "whisper" (text))
 (declare-function whisper--add-timestamps "whisper" (text segments offset &optional last))
+(declare-function whisper--call-with-session-settings "whisper" (function))
 (declare-function whisper--ensure-server "whisper" ())
 (declare-function whisper--incremental "whisper" ())
 (declare-function whisper--insert-part "whisper" (text))
@@ -36,12 +37,13 @@
 (declare-function whisper--modification-time "whisper" ())
 (declare-function whisper--request "whisper" (file timestamps))
 (declare-function whisper--separate "whisper" (text))
+(declare-function whisper--session-buffer "whisper" (session) t)
+(declare-function whisper--session-end-marker "whisper" (session) t)
+(declare-function whisper--session-inserted "whisper" (session) t)
 (declare-function whisper--start-curl "whisper" (arguments headers &rest options))
 (declare-function whisper-recording-p "whisper" ())
-(defvar whisper--end-marker)
 (defvar whisper--ffmpeg-input-file)
-(defvar whisper--inserted)
-(defvar whisper--point-buffer)
+(defvar whisper--session)
 (defvar whisper--temp-file)
 (defvar whisper-segment-timestamps)
 (defvar whisper-server-mode)
@@ -199,7 +201,7 @@ nil if there is none."
 (defun whisper--live-show (live text)
   "Show TEXT as the preview of LIVE."
   (let ((text (string-trim-right (replace-regexp-in-string "[[:space:]]+" " " text))))
-    (unless whisper--inserted
+    (unless (whisper--session-inserted whisper--session)
       (setq text (whisper--add-prefix (string-trim-left text))))
     (when (overlay-buffer (whisper--live-overlay live))
       ;; Emacs does not scroll through overlays that do not fit in the window
@@ -237,8 +239,9 @@ Otherwise keep it in LIVE until the end."
               (not (string-empty-p (whisper--live-text live))))
           (setf (whisper--live-text live) (whisper--join (whisper--live-text live) text))
         (whisper--insert-part text)
-        (when (marker-buffer whisper--end-marker)
-          (move-overlay (whisper--live-overlay live) whisper--end-marker whisper--end-marker)))
+        (let ((end (whisper--session-end-marker whisper--session)))
+          (when (marker-buffer end)
+            (move-overlay (whisper--live-overlay live) end end))))
     (error
      (setf (whisper--live-text live) text)
      (message "Could not insert text yet: %s" (error-message-string err)))))
@@ -246,7 +249,8 @@ Otherwise keep it in LIVE until the end."
 (defun whisper--live-schedule (live seconds)
   "Update the preview of LIVE in SECONDS."
   (setf (whisper--live-timer live)
-        (run-at-time (max 0 seconds) nil #'whisper--live-update live)))
+        (run-at-time (max 0 seconds) nil #'whisper--call-with-session-settings
+                     (lambda () (whisper--live-update live)))))
 
 (defun whisper--live-update (live)
   "Transcribe what has been said since the last split in LIVE, and show it."
@@ -282,7 +286,9 @@ Otherwise keep it in LIVE until the end."
                          (kill-buffer (process-buffer process))
                          (when (and (eq live whisper--live) (whisper-recording-p))
                            (unwind-protect
-                               (whisper--live-received live response (and split audio))
+                               (whisper--call-with-session-settings
+                                (lambda ()
+                                  (whisper--live-received live response (and split audio))))
                              (whisper--live-schedule
                               live (- whisper-live-preview-interval
                                       (- (float-time) started))))))))))))))))
@@ -312,7 +318,7 @@ If AUDIO, which it is for, is non-nil, split it if possible."
         (setq text (substring text (car split))))
       (let ((shown (whisper--join (whisper--live-text live) text)))
         (whisper--live-show
-         live (concat (and whisper--inserted
+         live (concat (and (whisper--session-inserted whisper--session)
                            (string-match-p "\\`[[:space:]]" (whisper--separate (string-trim shown)))
                            " ")
                       shown))))))
@@ -328,7 +334,7 @@ OLD-TIME is `whisper--modification-time' from before it was started."
   (when (and whisper-live-preview whisper-server-mode (not whisper--ffmpeg-input-file))
     (when (eq whisper-server-mode 'local)
       (whisper--ensure-server))
-    (with-current-buffer whisper--point-buffer
+    (with-current-buffer (whisper--session-buffer whisper--session)
       (setq whisper--live
             (make-whisper--live
              :overlay (make-overlay (point) (point) nil t t)

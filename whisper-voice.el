@@ -136,10 +136,9 @@ Return nil if the user declines."
           (setq best phrase
                 best-distance distance))))))
 
-(defun whisper-voice--run-phrase (text buffer)
-  "Do what the phrase TEXT says, if BUFFER is still selected."
+(defun whisper-voice--run-phrase (text phrases buffer)
+  "Do what the phrase TEXT in PHRASES says, if BUFFER is still selected."
   (let* ((heard (whisper-voice--normalize text))
-         (phrases (whisper-voice--phrases))
          (exact (assoc heard phrases))
          (match (or exact (whisper-voice--closest heard phrases))))
     (cond
@@ -156,7 +155,8 @@ Return nil if the user declines."
 (defun whisper-voice--command-spoken (text)
   "Do what the phrase TEXT says, once transcribing has been cleaned up after."
   ;; Not from the process sentinel, where commands could not be quit
-  (run-at-time 0 nil #'whisper-voice--run-phrase text (current-buffer)))
+  (run-at-time 0 nil #'whisper-voice--run-phrase text (whisper-voice--phrases)
+               (current-buffer)))
 
 ;;;###autoload
 (defun whisper-voice-run (&optional arg)
@@ -224,11 +224,12 @@ Phrases that insert something are already replaced."
 If recording goes on, what is said next goes where point is now."
   (if (not (whisper-recording-p))
       (run-hooks 'whisper-after-insert-hook)
-    (when (and (buffer-live-p buffer) (eq buffer (marker-buffer whisper--end-marker)))
-      (with-current-buffer buffer
-        (set-marker whisper--end-marker (point))
-        (when whisper--live
-          (move-overlay (whisper--live-overlay whisper--live) (point) (point)))))))
+    (let ((end (whisper--session-end-marker whisper--session)))
+      (when (and (buffer-live-p buffer) (eq buffer (marker-buffer end)))
+        (with-current-buffer buffer
+          (set-marker end (point))
+          (when whisper--live
+            (move-overlay (whisper--live-overlay whisper--live) (point) (point))))))))
 
 (defun whisper-voice--strings (pieces)
   "Return the strings in PIECES as one."
@@ -292,11 +293,12 @@ and the text leave it, whatever `whisper-return-cursor' is."
       (setq pieces (cons (whisper--separate (car pieces)) (cdr pieces))))
     (if (cl-every #'stringp pieces)
         (whisper--insert-at-marker (apply #'concat pieces))
-      (setq whisper--inserted (or (car (last (cl-remove-if-not #'stringp pieces)))
-                                  whisper--inserted
-                                  ""))
+      (setf (whisper--session-inserted whisper--session)
+            (or (car (last (cl-remove-if-not #'stringp pieces)))
+                (whisper--session-inserted whisper--session)
+                ""))
       (run-at-time 0 nil #'whisper-voice--perform pieces
-                   (copy-marker whisper--end-marker)))))
+                   (copy-marker (whisper--session-end-marker whisper--session))))))
 
 (defun whisper-voice--splittable-p (text)
   "Return nil if TEXT ends with a trigger word, with the phrase still to come."

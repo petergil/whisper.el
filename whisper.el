@@ -236,7 +236,7 @@ With `whisper-live-preview', a symbol with a non-nil property
 `whisper-incremental' is also called with parts of the text during recording.
 The property is a function that is called with such a part, and returns nil if
 the text must not be split after it.  The text then belongs at
-`whisper--end-marker' instead of at point."
+`whisper--session-end-marker' of `whisper--session' instead of at point."
   :type '(choice (const :tag "Insert the text" nil) function)
   :group 'whisper)
 
@@ -347,16 +347,20 @@ This hook will be run in the original buffer the text was just inserted."
 (defvar whisper--rescue-buffer-name "*whisper-rescued*"
   "Name of the buffer for text that could not be inserted.")
 
-(defvar whisper--point-buffer nil)
-(defvar whisper--text-function nil
-  "Value of `whisper-text-function' when the current recording was started.")
-(defvar whisper--save-recording nil
-  "Value of `whisper-save-recordings' when the current recording was started.")
-(defvar whisper--saved-file nil
-  "Where to save the current recording, or nil to not do so.")
-(defvar whisper--prefix nil
-  "What to put before the text of this recording, or nil if there is nothing.
-It is also nil once it has been inserted.")
+(cl-defstruct whisper--session
+  "State of a recording, from when it starts until its text is inserted."
+  (buffer nil :documentation "Buffer where it was started.")
+  (settings nil :documentation "Alist from `whisper--special-settings'.")
+  (text-function nil :documentation "Value of `whisper-text-function'.")
+  (save nil :documentation "Value of `whisper-save-recordings'.")
+  (saved-file nil :documentation "Where to save the recording, or nil to not do so.")
+  (prefix nil :documentation "What to insert before the text, or nil if nothing remains.")
+  (marker (make-marker) :documentation "Where recording was started.")
+  (end-marker (make-marker) :documentation "Where to insert text next.")
+  (inserted nil :documentation "The last text inserted, or nil if there is none yet."))
+
+(defvar whisper--session nil
+  "The `whisper--session' of the current recording, or nil if there is none.")
 (defvar whisper--compilation-buffer nil)
 
 (defvar whisper--install-step nil
@@ -371,12 +375,6 @@ It is also nil once it has been inserted.")
           (lambda ()
             (when (process-live-p whisper--server-process)
               (delete-process whisper--server-process))))
-
-(defvar whisper--marker (make-marker))
-(defvar whisper--end-marker (make-marker)
-  "Where to insert text next, after what is already inserted.")
-(defvar whisper--inserted nil
-  "The last text inserted for this recording, or nil if there is none yet.")
 
 (defvar whisper--install-path
   (when whisper-install-directory
@@ -600,30 +598,80 @@ Uses `whisper-server-baseurl' if set, otherwise constructs from
 (defun whisper--incremental ()
   "Return non-nil if text can be inserted before recording has ended.
 If it is a function, it tells if the text can be split after its argument."
-  (if whisper--text-function
-      (and (symbolp whisper--text-function)
-           (get whisper--text-function 'whisper-incremental))
-    whisper-insert-text-at-point))
+  (let ((text-function (whisper--session-text-function whisper--session)))
+    (if text-function
+        (and (symbolp text-function)
+             (get text-function 'whisper-incremental))
+      whisper-insert-text-at-point)))
 
 (defun whisper--modification-time ()
   "Return when `whisper--temp-file' was modified, or nil if it does not exist."
   (file-attribute-modification-time (file-attributes whisper--temp-file)))
 
-(defun whisper--add-prefix (text)
-  "Return TEXT after `whisper--prefix', if there is one and TEXT is not blank."
-  (if (and whisper--prefix (string-match-p "[^[:space:]]" text))
-      (concat whisper--prefix (string-trim-left text))
-    text))
+(defconst whisper--settings
+  '(whisper-display-transcription-buffer
+    whisper-insert-text-at-point
+    whisper-language
+    whisper-live-preview
+    whisper-live-preview-interval
+    whisper-live-preview-split
+    whisper-model
+    whisper-openai-api-baseurl
+    whisper-openai-api-key
+    whisper-openai-model
+    whisper-quantize
+    whisper-return-cursor
+    whisper-segment-timestamps
+    whisper-server-baseurl
+    whisper-server-host
+    whisper-server-mode
+    whisper-server-port
+    whisper-show-progress-in-mode-line
+    whisper-transcription-buffer-name-function
+    whisper-translate
+    whisper-use-threads)
+  "Settings that can be different for one recording.")
 
-(defun whisper--prepare-saving ()
-  "Decide where to save the recording that is about to start, if anywhere."
-  (setq whisper--saved-file nil
-        whisper--prefix nil)
-  (when-let* ((whisper--save-recording)
+(defun whisper--special-settings ()
+  "Return an alist of `whisper--settings' that only apply here and now.
+These are bound by the caller, or local to the current buffer, and so would be
+lost when the recording has ended."
+  (cl-loop for setting in whisper--settings
+           for value = (symbol-value setting)
+           unless (equal value (default-toplevel-value setting))
+           collect (cons setting value)))
+
+(defun whisper--call-with-session-settings (function)
+  "Call FUNCTION with the settings that are special for this recording."
+  (let ((settings (and whisper--session (whisper--session-settings whisper--session))))
+    (if (not settings)
+        (funcall function)
+      ;; Where none of them are local, as binding them would then only affect
+      ;; that buffer
+      (with-temp-buffer
+        (cl-progv (mapcar #'car settings) (mapcar #'cdr settings)
+          (funcall function))))))
+
+(defmacro whisper--with-session-settings (&rest body)
+  "Evaluate BODY with the settings that are special for this recording.
+For what runs later than the command that started it."
+  (declare (indent 0) (debug t))
+  `(whisper--call-with-session-settings (lambda () ,@body)))
+
+(defun whisper--add-prefix (text)
+  "Return TEXT after the prefix, if there is one and TEXT is not blank."
+  (let ((prefix (whisper--session-prefix whisper--session)))
+    (if (and prefix (string-match-p "[^[:space:]]" text))
+        (concat prefix (string-trim-left text))
+      text)))
+
+(defun whisper--prepare-saving (session)
+  "Decide where to save the recording for SESSION, if anywhere."
+  (when-let* (((whisper--session-save session))
               ((not whisper--ffmpeg-input-file))
+              (buffer (whisper--session-buffer session))
               ;; Indirect buffers, as when capturing with Org, have no file
-              (file (buffer-file-name (or (buffer-base-buffer whisper--point-buffer)
-                                          whisper--point-buffer)))
+              (file (buffer-file-name (or (buffer-base-buffer buffer) buffer)))
               (time (format-time-string whisper-save-recordings-format)))
     (when (string-search "/" time)
       (user-error "`whisper-save-recordings-format' cannot contain \"/\""))
@@ -631,20 +679,19 @@ If it is a function, it tells if the text can be split after its argument."
              for name = time then (format "%s-%d" time n)
              for path = (expand-file-name (concat name ".wav") (file-name-directory file))
              unless (file-exists-p path)
-             return (setq whisper--saved-file path
-                          whisper--prefix (concat name ": ")))))
+             return (setf (whisper--session-saved-file session) path
+                          (whisper--session-prefix session) (concat name ": ")))))
 
-(defun whisper--save-recording ()
-  "Save the recording that has just ended, if it is to be saved."
-  (when whisper--saved-file
+(defun whisper--save-recording (session)
+  "Save the recording for SESSION, which has just ended, if it is to be saved."
+  (when-let* ((file (whisper--session-saved-file session)))
     (condition-case err
-        (copy-file whisper--temp-file whisper--saved-file)
+        (copy-file whisper--temp-file file)
       (error
        ;; Not a message, which would be replaced at once
        (display-warning 'whisper (format "Could not save the recording as %s: %s"
-                                         whisper--saved-file (error-message-string err)))
-       (setq whisper--prefix nil)))
-    (setq whisper--saved-file nil)))
+                                         file (error-message-string err)))
+       (setf (whisper--session-prefix session) nil)))))
 
 (defun whisper--recording-ended (process event old-time)
   "Transcribe what PROCESS, which has ended with EVENT, has recorded.
@@ -671,24 +718,25 @@ OLD-TIME is `whisper--modification-time' from before it was started."
                (if (equal output "no output") "" (concat ": " output))))
      (t
       (set-file-modes whisper--temp-file #o600 'nofollow)
-      (whisper--save-recording)
+      (whisper--save-recording whisper--session)
       (let ((whisper--temp-file file))
         (whisper--transcribe-audio))))))
 
 (defun whisper--record-audio ()
   "Start audio recording process in the background."
-  (when (or whisper-insert-text-at-point whisper--text-function)
-    (with-current-buffer whisper--point-buffer
-      (setq whisper--marker (point-marker)
-            whisper--end-marker (point-marker))))
-  (setq whisper--inserted nil)
-  (whisper--prepare-saving)
-  (if whisper--ffmpeg-input-file
-      (message "[*] Pre-processing media file")
-    (message (if (and whisper--save-recording (not whisper--saved-file))
-                 "[*] Recording audio (not to be saved, as this buffer has no file)"
-               "[*] Recording audio"))
-    (whisper--setup-mode-line :show 'recording))
+  (let ((session whisper--session))
+    (when (or whisper-insert-text-at-point (whisper--session-text-function session))
+      (with-current-buffer (whisper--session-buffer session)
+        (set-marker (whisper--session-marker session) (point))
+        (set-marker (whisper--session-end-marker session) (point))))
+    (whisper--prepare-saving session)
+    (if whisper--ffmpeg-input-file
+        (message "[*] Pre-processing media file")
+      (message (if (and (whisper--session-save session)
+                        (not (whisper--session-saved-file session)))
+                   "[*] Recording audio (not to be saved, as this buffer has no file)"
+                 "[*] Recording audio"))
+      (whisper--setup-mode-line :show 'recording)))
   (if (string-equal whisper--ffmpeg-input-file whisper--temp-file)
       (whisper--transcribe-audio)
     (let ((old-time (whisper--modification-time)))
@@ -699,7 +747,8 @@ OLD-TIME is `whisper--modification-time' from before it was started."
              :connection-type nil
              :buffer (generate-new-buffer " *whisper-ffmpeg*")
              :sentinel (lambda (process event)
-                         (whisper--recording-ended process event old-time))))
+                         (whisper--with-session-settings
+                           (whisper--recording-ended process event old-time)))))
       (whisper--live-start old-time))))
 
 (defun whisper--ensure-server ()
@@ -809,16 +858,19 @@ Signal an error with the server's message if there is no transcribed text."
 
 (defun whisper--separate (text)
   "Return TEXT with what is needed between it and what was inserted before."
-  (cond ((not whisper--inserted) text)
-        ((string-match-p "[[:space:]]\\'" whisper--inserted) (string-trim-left text))
-        (t (substring (whisper--join whisper--inserted text) (length whisper--inserted)))))
+  (let ((before (whisper--session-inserted whisper--session)))
+    (cond ((not before) text)
+          ((string-match-p "[[:space:]]\\'" before) (string-trim-left text))
+          (t (substring (whisper--join before text) (length before))))))
 
 (defun whisper--insert-at-marker (text)
   "Insert TEXT after what is already inserted, and place the cursor.
 While recording, the cursor follows the text if it was at the end of it.  When
 done, it is placed according to `whisper-return-cursor'."
-  (with-current-buffer (marker-buffer whisper--end-marker)
-    (let* ((start (marker-position whisper--end-marker))
+  (with-current-buffer (marker-buffer (whisper--session-end-marker whisper--session))
+    (let* ((marker (whisper--session-marker whisper--session))
+           (end-marker (whisper--session-end-marker whisper--session))
+           (start (marker-position end-marker))
            (following (= (point) start))
            (windows (cl-remove-if-not (lambda (window) (= (window-point window) start))
                                       (get-buffer-window-list nil nil t)))
@@ -829,22 +881,22 @@ done, it is placed according to `whisper-return-cursor'."
           (goto-char start)
           (whisper--insert-text text)
           (setq end-pos (point))))
-      (set-marker whisper--end-marker end-pos)
+      (set-marker end-marker end-pos)
       ;; Unless the buffer has been narrowed to somewhere else
       (when (<= (point-min) start end-pos (point-max))
         (if whisper--live
             (when following
               (goto-char end-pos))
           (pcase whisper-return-cursor
-            ((or 'start 't) (goto-char whisper--marker))
+            ((or 'start 't) (goto-char marker))
             ('end (goto-char end-pos))
             ;; Not moved, as seen from before recording
-            (_ (when (and following whisper--inserted)
-                 (goto-char whisper--marker))))))
+            (_ (when (and following (whisper--session-inserted whisper--session))
+                 (goto-char marker))))))
       (when (or (not whisper--live) following)
         (dolist (window windows)
           (set-window-point window (point))))
-      (setq whisper--inserted text)
+      (setf (whisper--session-inserted whisper--session) text)
       (unless whisper--live
         (run-hooks 'whisper-after-insert-hook)))))
 
@@ -857,15 +909,16 @@ done, it is placed according to `whisper-return-cursor'."
         (insert (string-trim text) "\n\n")))))
 
 (defun whisper--deliver-text (text)
-  "Call `whisper--text-function' with TEXT."
-  (with-current-buffer (marker-buffer whisper--end-marker)
-    (if (whisper--incremental)
-        (funcall whisper--text-function text)
-      (save-excursion
-        (save-restriction
-          (widen)
-          (goto-char whisper--marker)
-          (funcall whisper--text-function text))))))
+  "Call the function for the text of this recording with TEXT."
+  (let ((text-function (whisper--session-text-function whisper--session)))
+    (with-current-buffer (marker-buffer (whisper--session-end-marker whisper--session))
+      (if (whisper--incremental)
+          (funcall text-function text)
+        (save-excursion
+          (save-restriction
+            (widen)
+            (goto-char (whisper--session-marker whisper--session))
+            (funcall text-function text)))))))
 
 (defun whisper--insert-part (text)
   "Run hooks on TEXT, the next part of what is being said, and insert it."
@@ -881,10 +934,10 @@ done, it is placed according to `whisper-return-cursor'."
                 (buffer-string))))
     (unless (string-empty-p text)
       (setq text (whisper--add-prefix text))
-      (if whisper--text-function
+      (if (whisper--session-text-function whisper--session)
           (whisper--deliver-text text)
         (whisper--insert-at-marker (whisper--separate text)))
-      (setq whisper--prefix nil))))
+      (setf (whisper--session-prefix whisper--session) nil))))
 
 (defun whisper--handle-transcription-output (pre-processor)
   "Handle transcription output after process finishes.
@@ -898,7 +951,7 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
         (insert text))
       ;; Before inserting the real text
       (whisper--live-end))
-    (when (and (= (buffer-size) 0) (not whisper--inserted))
+    (when (and (= (buffer-size) 0) (not (whisper--session-inserted whisper--session)))
       ;; Not an error, as this is what some models return for silence
       (message "Whisper command produced no output"))
     (let ((text (whisper--add-prefix (buffer-string))))
@@ -912,8 +965,8 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
 
 (defun whisper--insert-transcription ()
   "Run hooks on the text in the output buffer, and put it where it belongs."
-  (when (and (or whisper--text-function whisper-insert-text-at-point)
-             (not (marker-buffer whisper--end-marker)))
+  (when (and (or (whisper--session-text-function whisper--session) whisper-insert-text-at-point)
+             (not (marker-buffer (whisper--session-end-marker whisper--session))))
     (error "The buffer to insert text in is gone"))
   (with-current-buffer (get-buffer whisper--stdout-buffer-name)
     (goto-char (point-min))
@@ -924,15 +977,15 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
                             (save-excursion
                               (funcall f)))
                           nil))
-      (when whisper--prefix
+      (when (whisper--session-prefix whisper--session)
         (let ((text (whisper--add-prefix (buffer-string))))
           (erase-buffer)
           (insert text))
-        (setq whisper--prefix nil)))
+        (setf (whisper--session-prefix whisper--session) nil)))
     ;; If the last part is empty, this still places the cursor
-    (when (or (> (buffer-size) 0) whisper--inserted)
+    (when (or (> (buffer-size) 0) (whisper--session-inserted whisper--session))
       (cond
-       (whisper--text-function
+       ((whisper--session-text-function whisper--session)
         (whisper--deliver-text (buffer-string)))
        (whisper-insert-text-at-point
         (whisper--insert-at-marker (whisper--separate (buffer-string))))
@@ -953,9 +1006,10 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
     (whisper--rescue (whisper--add-prefix (whisper--live-text whisper--live)))
     (message "The first part of the text is in %s" whisper--rescue-buffer-name))
   (whisper--live-end)
-  (set-marker whisper--marker nil)
-  (set-marker whisper--end-marker nil)
-  (setq whisper--point-buffer nil)
+  (when whisper--session
+    (set-marker (whisper--session-marker whisper--session) nil)
+    (set-marker (whisper--session-end-marker whisper--session) nil)
+    (setq whisper--session nil))
   (when (get-buffer whisper--stdout-buffer-name) (kill-buffer whisper--stdout-buffer-name))
   (when (get-buffer whisper--stderr-buffer-name) (kill-buffer whisper--stderr-buffer-name))
   (whisper--setup-mode-line :hide 'transcribing)
@@ -1001,17 +1055,18 @@ OPTIONS are for `make-process'."
    :buffer (get-buffer-create whisper--stdout-buffer-name)
    :stderr (get-buffer-create whisper--stderr-buffer-name)
    :sentinel (lambda (process event)
-               (unwind-protect
-                   (cond
-                    ;; Status is `signal' rather than `exit' when user cancels, which isn't an error
-                    ((and (eq (process-status process) 'exit)
-                          (/= (process-exit-status process) 0))
-                     (error "Whisper request failed: %s"
-                            (whisper--curl-error-message (process-exit-status process))))
-                    ((and (get-buffer whisper--stdout-buffer-name)
-                          (string-equal "finished\n" event))
-                     (whisper--handle-transcription-output #'whisper--pre-process-json-output)))
-                 (whisper--cleanup-transcription)))))
+               (whisper--with-session-settings
+                 (unwind-protect
+                     (cond
+                      ;; Status is `signal' rather than `exit' when user cancels, which isn't an error
+                      ((and (eq (process-status process) 'exit)
+                            (/= (process-exit-status process) 0))
+                       (error "Whisper request failed: %s"
+                              (whisper--curl-error-message (process-exit-status process))))
+                      ((and (get-buffer whisper--stdout-buffer-name)
+                            (string-equal "finished\n" event))
+                       (whisper--handle-transcription-output #'whisper--pre-process-json-output)))
+                 (whisper--cleanup-transcription))))))
 
 (defun whisper--request (file timestamps)
   "Return the URL, headers and parameters of a request to transcribe FILE.
@@ -1101,17 +1156,18 @@ When SKIP-START is non-nil, do not attempt to start a local server."
                    (get-buffer-create whisper--stderr-buffer-name))
          :coding 'utf-8
          :sentinel (lambda (process event)
-                     (unwind-protect
-                         (cond
-                          ;; Status is `signal' when user cancels, which isn't an error
-                          ((and (eq (process-status process) 'exit)
-                                (/= (process-exit-status process) 0))
-                           (error "Transcribing failed: %s"
-                                  (whisper--command-error-message (process-exit-status process))))
-                          ((and (get-buffer whisper--stdout-buffer-name)
-                                (string-equal "finished\n" event))
-                           (whisper--handle-transcription-output #'whisper--pre-process-text-output)))
-                       (whisper--cleanup-transcription))))))
+                     (whisper--with-session-settings
+                       (unwind-protect
+                           (cond
+                            ;; Status is `signal' when user cancels, which isn't an error
+                            ((and (eq (process-status process) 'exit)
+                                  (/= (process-exit-status process) 0))
+                             (error "Transcribing failed: %s"
+                                    (whisper--command-error-message (process-exit-status process))))
+                            ((and (get-buffer whisper--stdout-buffer-name)
+                                  (string-equal "finished\n" event))
+                             (whisper--handle-transcription-output #'whisper--pre-process-text-output)))
+                       (whisper--cleanup-transcription)))))))
 
 (defun whisper--transcribe-audio ()
   "Start audio transcribing process in the background."
@@ -1306,7 +1362,8 @@ escapes me right now, to get let bindings work like synchronous code."
           (throw 'early-return nil)))
 
       ;; finally
-      (whisper--record-audio))))
+      (whisper--with-session-settings
+        (whisper--record-audio)))))
 
 (defun whisper-recording-p ()
   "Predicate function to check if whisper is currently recording."
@@ -1329,7 +1386,11 @@ This is a dwim function that does different things depending on current state:
 - When installation/download is already in progress, cancels those.
 - When installation is valid, starts recording audio.
 - When recording is in progress, stops it and starts transcribing.
-- When transcribing is in progress, cancels it."
+- When transcribing is in progress, cancels it.
+
+Settings that are bound around the call to this, or local to the current
+buffer, are used for all of the recording.  Those that are set as usual can
+still be changed while recording."
   (interactive "P")
   (if (process-live-p whisper--transcribing-process)
       (let ((process whisper--transcribing-process))
@@ -1346,10 +1407,12 @@ This is a dwim function that does different things depending on current state:
       (when-let* ((proc (get-buffer-process whisper--compilation-buffer)))
 	    (interrupt-process proc)))
      (t
-      (setq whisper--point-buffer (current-buffer)
-            whisper--text-function whisper-text-function
-            whisper--save-recording whisper-save-recordings)
       (run-hooks 'whisper-before-transcription-hook)
+      (setq whisper--session (make-whisper--session
+                              :buffer (current-buffer)
+                              :settings (whisper--special-settings)
+                              :text-function whisper-text-function
+                              :save whisper-save-recordings))
       (when (and whisper-install-whispercpp
                  (not (memq whisper-server-mode '(openai remote))))
         (whisper--check-model-consistency))

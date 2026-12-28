@@ -25,9 +25,7 @@
 The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
   (declare (indent 0) (debug t))
   `(let* ((whisper--temp-file (make-temp-file "whisper-test-" nil ".wav" "not really audio"))
-          (whisper--marker (make-marker))
-          (whisper--point-buffer nil)
-          (whisper--text-function nil)
+          (whisper--session nil)
           (whisper-text-function nil)
           (whisper--ffmpeg-input-file nil)
           (whisper--recording-process nil)
@@ -43,12 +41,7 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
           (whisper-live-preview nil)
           (whisper-save-recordings nil)
           (whisper-save-recordings-format "T%Y")
-          (whisper--save-recording nil)
-          (whisper--saved-file nil)
-          (whisper--prefix nil)
           (whisper--live nil)
-          (whisper--end-marker (make-marker))
-          (whisper--inserted nil)
           (whisper-insert-text-at-point t)
           (whisper-return-cursor 'start)
           (whisper-before-transcription-hook '(whisper--check-buffer-read-only-p))
@@ -686,7 +679,9 @@ Return a list of the resulting text and the requests, first first."
                   (cl-letf (((symbol-function 'whisper--live-show)
                              (lambda (live text)
                                (funcall show live text)
-                               (push (substring-no-properties (whisper-test--preview)) shown))))
+                               (push (substring-no-properties
+                                      (overlay-get (whisper--live-overlay live) 'after-string))
+                                     shown))))
                     (whisper-test--live
                      (whisper-test--audio '(2 1))
                      '("{\"text\":\" One\"}" "{\"error\":\"busy\"}" "{\"text\":\" One\\n two\"}")
@@ -1054,6 +1049,63 @@ Return a list of the resulting text and the requests, first first."
           (whisper--setup-mode-line :hide 'transcribing)
           (should-not global-mode-string))))))
 
+;;;; Settings for one recording
+
+(ert-deftest whisper-test-special-settings ()
+  (let ((default (default-toplevel-value 'whisper-language)))
+    (unwind-protect
+        (progn
+          (set-default-toplevel-value 'whisper-language "de")
+          (should-not (assq 'whisper-language (whisper--special-settings)))
+          (let ((whisper-language "sv"))
+            (should (equal (assq 'whisper-language (whisper--special-settings))
+                           '(whisper-language . "sv"))))
+          (with-temp-buffer
+            (setq-local whisper-language "fi")
+            (should (equal (assq 'whisper-language (whisper--special-settings))
+                           '(whisper-language . "fi")))
+            ;; Seen from other buffers, and from this one
+            (let ((whisper--session (make-whisper--session
+                                     :settings (whisper--special-settings))))
+              (whisper--with-session-settings
+                (should (equal whisper-language "fi"))
+                (with-temp-buffer (should (equal whisper-language "fi")))))
+            (should (equal (default-value 'whisper-language) "de"))))
+      (set-default-toplevel-value 'whisper-language default))))
+
+(ert-deftest whisper-test-settings-during-recording ()
+  "Settings are remembered if bound, and can otherwise be changed."
+  (pcase-dolist (`(,bound ,expected) '((t "sv") (nil "fi")))
+    (whisper-test--with-env
+      (let* ((default (default-toplevel-value 'whisper-language))
+             (run (symbol-function 'whisper-run))
+             (requests
+              (unwind-protect
+                  (cl-letf (((symbol-function 'whisper-run)
+                             (lambda (&optional arg)
+                               (cl-progv (and bound (not (whisper-recording-p)) '(whisper-language))
+                                   '("sv")
+                                 (funcall run arg)))))
+                    ;; As when it is not bound by the tests
+                    (set-default-toplevel-value 'whisper-language "en")
+                    (cadr (whisper-test--live
+                           (whisper-test--audio '(2 1)) '("{\"text\":\"One\"}")
+                           (lambda ()
+                             (whisper-test--wait-preview "One")
+                             (setq whisper-language "fi")))))
+                (set-default-toplevel-value 'whisper-language default))))
+        (should (whisper-test--field-p "language" expected (car (last requests))))
+        (when bound
+          (dolist (request requests)
+            (should (whisper-test--field-p "language" "sv" request))))))))
+
+(ert-deftest whisper-test-voice-run-language ()
+  (whisper-test--with-voice "ångra det"
+    (let ((whisper-language "sv"))
+      (whisper-voice-run whisper--temp-file))
+    (whisper-test--wait-voice)
+    (should (equal whisper-test--ran '("")))))
+
 ;;;; Saving recordings
 
 (defmacro whisper-test--with-saving (&rest body)
@@ -1128,13 +1180,14 @@ COMMAND is what to start it with instead of `whisper-run'.  Return the text."
   (whisper-test--with-saving
     (with-temp-buffer
       (setq buffer-file-name (concat directory "notes.org"))
-      (let ((whisper--save-recording t)
-            (whisper--point-buffer (make-indirect-buffer (current-buffer) " *whisper-indirect*")))
+      (let* ((buffer (make-indirect-buffer (current-buffer) " *whisper-indirect*"))
+             (whisper--session (make-whisper--session :save t :buffer buffer)))
         (unwind-protect
             (progn
-              (whisper--prepare-saving)
-              (should (equal whisper--saved-file (concat directory stamp ".wav"))))
-          (kill-buffer whisper--point-buffer)
+              (whisper--prepare-saving whisper--session)
+              (should (equal (whisper--session-saved-file whisper--session)
+                             (concat directory stamp ".wav"))))
+          (kill-buffer buffer)
           (setq buffer-file-name nil))))))
 
 (ert-deftest whisper-test-save-recordings-live-preview ()
