@@ -41,6 +41,8 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
           (whisper-segment-timestamps nil)
           (whisper-live-preview nil)
           (whisper--live nil)
+          (whisper--end-marker (make-marker))
+          (whisper--inserted nil)
           (whisper-insert-text-at-point t)
           (whisper-return-cursor 'start)
           (whisper-before-transcription-hook '(whisper--check-buffer-read-only-p))
@@ -623,7 +625,11 @@ Return a list of the resulting text and the requests, first first."
              '("{\"text\":\"One. Two\",\"segments\":[{\"text\":\"One. Two\",\"start\":0,\"end\":6,\"words\":[\
 {\"word\":\"One.\",\"start\":1,\"end\":3},{\"word\":\"Two\",\"start\":3.2,\"end\":6}]}]}"
                "{\"text\":\"Two three\",\"segments\":[{\"text\":\"Two three\",\"start\":1,\"end\":2}]}")
-             (lambda () (whisper-test--wait-preview "One. Two three"))))
+             (lambda ()
+               (whisper-test--wait-preview " Two three")
+               ;; The cursor follows
+               (should (equal (buffer-string) "[One.]"))
+               (should (= (point) 6)))))
            (text (car result)))
       ;; The first sentence is from before the split, and not sent again
       (should (equal text "[One. Two three]"))
@@ -636,6 +642,66 @@ Return a list of the resulting text and the requests, first first."
       (should (< 3 (get-text-property 1 'whisper-end text) 3.2))
       (should (< 4 (get-text-property 6 'whisper-start text) 4.2)))))
 
+(defun whisper-test--split-response (first second)
+  "Return a response with the text FIRST and SECOND, with a pause between them."
+  (json-serialize
+   `(:text ,(concat first " " second)
+     :segments [(:text ,first :start 1 :end 3) (:text ,second :start 3.2 :end 6)])))
+
+(ert-deftest whisper-test-live-preview-split-cursor ()
+  (whisper-test--with-env
+    (let ((whisper-live-preview-split 5)
+          (audio (whisper-test--audio '(3 100) '(0.2 0) '(3 101))))
+      (pcase-dolist (`(,whisper-return-cursor ,move ,expected)
+                     '((start nil 2) (end nil 11) (nil nil 2) (nil t 1)))
+        (let* ((hook-runs 0)
+               (after nil)
+               (whisper-after-transcription-hook
+                (list (lambda () (upcase-region (point-min) (point-max)))))
+               (whisper-after-insert-hook
+                (list (lambda () (cl-incf hook-runs) (setq after (point))))))
+          (should (equal (car (whisper-test--live
+                               audio
+                               (list (whisper-test--split-response "One." "Two")
+                                     "{\"text\":\"Two.\"}")
+                               (lambda ()
+                                 (when move (goto-char 1))
+                                 (whisper-test--wait-preview " Two.")
+                                 (should (equal (buffer-string) "[ONE.]"))
+                                 (should (= (point) (if move 1 6))))))
+                         "[ONE. TWO.]"))
+          (should (= hook-runs 1))
+          (should (equal (list whisper-return-cursor move after)
+                         (list whisper-return-cursor move expected))))))))
+
+(ert-deftest whisper-test-live-preview-split-function ()
+  "Functions that are not made for it get all of the text at once."
+  (whisper-test--with-env
+    (let* ((whisper-live-preview-split 5)
+           (calls nil)
+           (whisper-text-function (lambda (text) (push text calls))))
+      (should (equal (car (whisper-test--live
+                           (whisper-test--audio '(3 100) '(0.2 0) '(3 101))
+                           (list (whisper-test--split-response "One." "Two") "{\"text\":\"Two.\"}")
+                           (lambda ()
+                             (whisper-test--wait-preview "One. Two.")
+                             (should-not calls))))
+                     "[]"))
+      (should (equal calls '("One. Two."))))))
+
+(ert-deftest whisper-test-live-preview-split-hook-error ()
+  "Text is not lost if it cannot be inserted during recording."
+  (whisper-test--with-env
+    (let* ((whisper-live-preview-split 5)
+           (fail t)
+           (whisper-after-transcription-hook
+            (list (lambda () (when fail (setq fail nil) (error "Oops"))))))
+      (should (equal (car (whisper-test--live
+                           (whisper-test--audio '(3 100) '(0.2 0) '(3 101))
+                           (list (whisper-test--split-response "One." "Two") "{\"text\":\"Two.\"}")
+                           (lambda () (whisper-test--wait-preview "One. Two."))))
+                     "[One. Two.]")))))
+
 (ert-deftest whisper-test-live-preview-no-times ()
   "Previews go on if the server cannot say when words were said."
   (whisper-test--with-env
@@ -645,6 +711,37 @@ Return a list of the resulting text and the requests, first first."
                            '("{\"error\":\"no verbose_json\"}" "{\"text\":\"One. Two\"}")
                            (lambda () (whisper-test--wait-preview "One. Two"))))
                      "[One. Two]")))))
+
+(ert-deftest whisper-test-live-preview-old-recording ()
+  "The previous recording, in the same file, is not shown."
+  (whisper-test--with-env
+    (let ((old (whisper-test--audio '(2 7)))
+          (new (whisper-test--audio '(2 9)))
+          (source (make-temp-file "whisper-test-source"))
+          (whisper-live-preview t)
+          (whisper-live-preview-interval 0))
+      (unwind-protect
+          (cl-letf (((symbol-function 'whisper--record-command)
+                     (lambda (file)
+                       (list "sh" "-c" (concat "trap 'exit 255' INT; sleep 0.3; cat \"$0\" >\"$1\"; "
+                                               "while :; do sleep 0.02; done")
+                             source file))))
+            (whisper--write-audio old whisper--temp-file)
+            (whisper--write-audio new source)
+            (let ((requests
+                   (whisper-test--serve
+                    "200 OK" "{\"text\":\"New\"}"
+                    (lambda (url)
+                      (let ((whisper-openai-api-baseurl url))
+                        (with-temp-buffer
+                          (whisper-run)
+                          (whisper-test--wait-preview "New")
+                          (whisper-run)
+                          (whisper-test--wait)))))))
+              (should (>= (length requests) 2))
+              (dolist (request requests)
+                (should (string-search new request)))))
+        (delete-file source)))))
 
 (ert-deftest whisper-test-live-preview-record-error ()
   (whisper-test--with-env
@@ -762,6 +859,40 @@ Return a list of the resulting text and the requests, first first."
     (whisper-test--wait-voice)
     (should (equal (buffer-string) "One.\nTwo."))
     (should (= (point) 1))))
+
+(ert-deftest whisper-test-voice-live-preview ()
+  (whisper-test--with-voice ""
+    (pcase-dolist (`(,first ,preview ,during ,runs)
+                   ;; What is there during recording, and what has been run
+                   '(("One. Computer, do it." " Two." "[One. ]" ("[One. "))
+                     ("One. Computer, new line." " Two." "[One.\n]" nil)
+                     ;; Not split between the trigger and the phrase
+                     ("One. Computer." "One. Computer. Do it. Two." "[]" nil)))
+      (let* ((whisper-server-mode 'openai)
+             (whisper-live-preview-split 5)
+             (whisper-return-cursor 'end)
+             (whisper-text-function #'whisper-voice-dictated)
+             (whisper-test--ran nil)
+             (held (equal during "[]")))
+        (should
+         (equal
+          (car (whisper-test--live
+                (whisper-test--audio '(3 100) '(0.2 0) '(3 101))
+                (list (whisper-test--split-response first (if held "Do it. Two." "Two."))
+                      (if held
+                          "{\"text\":\"One. Computer. Do it. Two.\"}"
+                        "{\"text\":\" Two.\"}"))
+                (lambda ()
+                  (set-window-buffer nil (current-buffer))
+                  (let ((deadline (+ (float-time) 5)))
+                    (while (and (not (equal (string-trim (or (whisper-test--preview) ""))
+                                            (string-trim preview)))
+                                (< (float-time) deadline))
+                      (accept-process-output nil 0.02)))
+                  (sit-for 0.05)
+                  (should (equal (list (buffer-string) whisper-test--ran) (list during runs))))))
+          (if held "[One. Two.]" (concat (substring during 0 -1) "Two.]"))))
+        (should (equal whisper-test--ran (if held '("[One. ") runs)))))))
 
 (ert-deftest whisper-test-voice-split ()
   (whisper-test--with-voice ""

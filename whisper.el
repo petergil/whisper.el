@@ -231,8 +231,12 @@ They are less frequent if transcribing takes longer than this."
 (defcustom whisper-live-preview-split 25
   "Number of seconds after which to split recordings with a live preview.
 The split is made after the last sentence that has ended.  Text before it is
-kept as it is, and only what comes after is transcribed from then on, also when
+inserted, and only what comes after is transcribed from then on, also when
 recording stops.  This keeps long recordings fast.
+
+`whisper-after-transcription-hook' then runs for each part of the text, but
+`whisper-after-insert-hook' only once, at the end.  If the text is not to be
+inserted where recording started, all of it is instead handled at the end.
 
 If nil, recordings are never split.  Neither are they when translating, or if
 the server does not say when words or segments were said."
@@ -260,7 +264,13 @@ It is called in the buffer where recording was started, with point where it was
 then, and after `whisper-after-transcription-hook'.
 
 What counts is the value when recording starts.  A command can therefore bind
-this around a call to `whisper-run' to only affect that recording."
+this around a call to `whisper-run' to only affect that recording.
+
+With `whisper-live-preview', a symbol with a non-nil property
+`whisper-incremental' is also called with parts of the text during recording.
+The property is a function that is called with such a part, and returns nil if
+the text must not be split after it.  The text then belongs at
+`whisper--end-marker' instead of at point."
   :type '(choice (const :tag "Insert the text" nil) function)
   :group 'whisper)
 
@@ -364,9 +374,10 @@ This hook will be run in the original buffer the text was just inserted."
   (timer nil :documentation "Timer for the next update.")
   (process nil :documentation "Process transcribing what to show next.")
   (overlay nil :documentation "Overlay showing the text.")
+  (old-time nil :documentation "Modification time of the previous recording.")
   (file nil :documentation "File for the part of the audio to transcribe.")
   (offset 0 :documentation "Bytes of audio that TEXT is for.")
-  (text "" :documentation "Text before the last split, which is final.")
+  (text "" :documentation "Final text that is not inserted until the end.")
   (no-split nil :documentation "Non-nil if the server refused to give times."))
 
 (defvar whisper--live nil
@@ -379,6 +390,10 @@ This hook will be run in the original buffer the text was just inserted."
               (delete-process whisper--server-process))))
 
 (defvar whisper--marker (make-marker))
+(defvar whisper--end-marker (make-marker)
+  "Where to insert text next, after what is already inserted.")
+(defvar whisper--inserted nil
+  "The last text inserted for this recording, or nil if there is none yet.")
 
 (defvar whisper--install-path
   (when whisper-install-directory
@@ -672,7 +687,9 @@ nil if there is none."
 
 (defun whisper--live-show (live text)
   "Show TEXT as the preview of LIVE."
-  (let ((text (string-trim (replace-regexp-in-string "[[:space:]]+" " " text))))
+  (let ((text (string-trim-right (replace-regexp-in-string "[[:space:]]+" " " text))))
+    (unless whisper--inserted
+      (setq text (string-trim-left text)))
     (when (overlay-buffer (whisper--live-overlay live))
       ;; Emacs does not scroll through overlays that do not fit in the window
       (when (> (length text) 600)
@@ -681,7 +698,61 @@ nil if there is none."
         (setq text (propertize text 'face 'whisper-live-preview))
         ;; Show the cursor before the text, not after
         (put-text-property 0 1 'cursor t text))
-      (overlay-put (whisper--live-overlay live) 'after-string text))))
+      (overlay-put (whisper--live-overlay live) 'after-string text)
+      (whisper--live-scroll live (length text)))))
+
+(defun whisper--live-scroll (live length)
+  "Scroll for the preview of LIVE, of LENGTH characters, to be visible.
+Only in windows where the cursor is at the preview."
+  (let* ((overlay (whisper--live-overlay live))
+         (position (overlay-start overlay)))
+    (dolist (window (get-buffer-window-list (overlay-buffer overlay) nil t))
+      (when (= (window-point window) position)
+        (with-selected-window window
+          (let* ((column (save-excursion (goto-char position) (current-column)))
+                 (lines (1+ (/ (+ length (% column (max 1 (window-body-width))))
+                               (max 1 (1- (window-body-width))))))
+                 (row (cdr (posn-col-row (or (posn-at-point position) '(nil nil (0 . 0) 0)))))
+                 (height (window-body-height)))
+            ;; Text wraps before the edge with `visual-line-mode'
+            (when (and row (< (- height row) (1+ lines)))
+              (recenter (max 0 (- height lines 2))))))))))
+
+(defun whisper--incremental ()
+  "Return non-nil if text can be inserted before recording has ended.
+If it is a function, it tells if the text can be split after its argument."
+  (if whisper--text-function
+      (and (symbolp whisper--text-function)
+           (get whisper--text-function 'whisper-incremental))
+    whisper-insert-text-at-point))
+
+(defun whisper--live-finished (live text)
+  "Insert TEXT, which is final, while LIVE goes on.
+Otherwise keep it in LIVE until the end."
+  (condition-case err
+      (if (or (not (whisper--incremental))
+              (not (string-empty-p (whisper--live-text live))))
+          (setf (whisper--live-text live) (whisper--join (whisper--live-text live) text))
+        (let ((text (with-temp-buffer
+                      (insert text)
+                      (let ((buffer (current-buffer)))
+                        (goto-char (point-min))
+                        (run-hook-wrapped 'whisper-after-transcription-hook
+                                          (lambda (f)
+                                            (with-current-buffer buffer
+                                              (save-excursion (funcall f)))
+                                            nil)))
+                      (buffer-string))))
+          (unless (string-empty-p text)
+            (if whisper--text-function
+                (whisper--deliver-text text)
+              (whisper--insert-at-marker (whisper--separate text)))
+            (when (marker-buffer whisper--end-marker)
+              (move-overlay (whisper--live-overlay live)
+                            whisper--end-marker whisper--end-marker)))))
+    (error
+     (setf (whisper--live-text live) text)
+     (message "Could not insert text yet: %s" (error-message-string err)))))
 
 (defun whisper--live-schedule (live seconds)
   "Update the preview of LIVE in SECONDS."
@@ -692,7 +763,9 @@ nil if there is none."
   "Transcribe what has been said since the last split in LIVE, and show it."
   (when (and (eq live whisper--live) (whisper-recording-p))
     (let* ((started (float-time))
-           (audio (whisper--read-audio whisper--temp-file (whisper--live-offset live)))
+           ;; The file has the previous recording until FFmpeg opens it
+           (audio (unless (equal (whisper--modification-time) (whisper--live-old-time live))
+                    (whisper--read-audio whisper--temp-file (whisper--live-offset live))))
            (seconds (/ (length audio) (float whisper--bytes-per-second))))
       (if (< seconds 1)
           (whisper--live-schedule live 0.2)
@@ -737,25 +810,38 @@ If AUDIO, which it is for, is non-nil, split it if possible."
                      (whisper--find-split text segments
                                           (/ (length audio)
                                              (float whisper--bytes-per-second)))))
-         (before (whisper--live-text live)))
+         (incremental (whisper--incremental)))
+    (when (and split (functionp incremental)
+               (not (funcall incremental (substring text 0 (car split)))))
+      (setq split nil))
     ;; Errors are otherwise ignored, as the recording is not affected
     (if (not (stringp text))
         (when (and audio (hash-table-p response))
           (setf (whisper--live-no-split live) t))
-      (whisper--live-show live (whisper--join before text))
       (when split
         (when whisper-segment-timestamps
           (whisper--add-timestamps text segments (whisper--live-seconds live) (cdr split)))
-        (setf (whisper--live-text live)
-              (whisper--join before (substring text 0 (car split))))
-        (cl-incf (whisper--live-offset live) (whisper--quietest audio (cdr split)))))))
+        (cl-incf (whisper--live-offset live) (whisper--quietest audio (cdr split)))
+        (whisper--live-finished live (substring text 0 (car split)))
+        (setq text (substring text (car split))))
+      (let ((shown (whisper--join (whisper--live-text live) text)))
+        (whisper--live-show
+         live (concat (and whisper--inserted
+                           (string-match-p "\\`[[:space:]]" (whisper--separate (string-trim shown)))
+                           " ")
+                      shown))))))
 
 (defun whisper--live-seconds (live)
   "Return the time of the last split in LIVE."
   (/ (whisper--live-offset live) (float whisper--bytes-per-second)))
 
-(defun whisper--live-start ()
-  "Start the live preview of the current recording, if enabled."
+(defun whisper--modification-time ()
+  "Return when `whisper--temp-file' was modified, or nil if it does not exist."
+  (file-attribute-modification-time (file-attributes whisper--temp-file)))
+
+(defun whisper--live-start (old-time)
+  "Start the live preview of the current recording, if enabled.
+OLD-TIME is `whisper--modification-time' from before it was started."
   (whisper--live-end)
   (when (and whisper-live-preview whisper-server-mode (not whisper--ffmpeg-input-file))
     (when (eq whisper-server-mode 'local)
@@ -764,6 +850,7 @@ If AUDIO, which it is for, is non-nil, split it if possible."
       (setq whisper--live
             (make-whisper--live
              :overlay (make-overlay (point) (point) nil t t)
+             :old-time old-time
              :file (concat (file-name-sans-extension whisper--temp-file) "-live.wav"))))
     (whisper--live-schedule whisper--live 0)))
 
@@ -798,38 +885,41 @@ Return the file with the audio that remains to transcribe."
   "Start audio recording process in the background."
   (when (or whisper-insert-text-at-point whisper--text-function)
     (with-current-buffer whisper--point-buffer
-      (setq whisper--marker (point-marker))))
+      (setq whisper--marker (point-marker)
+            whisper--end-marker (point-marker))))
+  (setq whisper--inserted nil)
   (if whisper--ffmpeg-input-file
       (message "[*] Pre-processing media file")
     (message "[*] Recording audio")
     (whisper--setup-mode-line :show 'recording))
   (if (string-equal whisper--ffmpeg-input-file whisper--temp-file)
       (whisper--transcribe-audio)
-    (setq whisper--recording-process
-          (make-process
-           :name "whisper-recording"
-           :command (whisper--record-command whisper--temp-file)
-           :connection-type nil
-           :buffer (generate-new-buffer " *whisper-ffmpeg*")
-           :sentinel (lambda (process event)
-                       (whisper--setup-mode-line :hide 'recording)
-                       (let ((output (whisper--take-ffmpeg-output process))
-                             (file (whisper--live-stop)))
-                         (cond ((or (string-equal "finished\n" event)
-                                    ;; this is would be sane
-                                    (string-equal "terminated\n" event)
-                                    ;; but this is reality
-                                    (string-equal "exited abnormally with code 255\n" event))
-                                (progn
-                                  (set-file-modes whisper--temp-file #o600 'nofollow)
-                                  (let ((whisper--temp-file file))
-                                    (whisper--transcribe-audio))))
-                               ((string-match-p "exited abnormally with code [0-9]+\n" event)
-                                (whisper--live-end)
-                                (if whisper--ffmpeg-input-file
-                                    (error "FFmpeg failed to convert given file: %s" output)
-                                  (error "FFmpeg failed to record audio: %s" output))))))))
-    (whisper--live-start)))
+    (let ((old-time (whisper--modification-time)))
+      (setq whisper--recording-process
+            (make-process
+             :name "whisper-recording"
+             :command (whisper--record-command whisper--temp-file)
+             :connection-type nil
+             :buffer (generate-new-buffer " *whisper-ffmpeg*")
+             :sentinel (lambda (process event)
+                         (whisper--setup-mode-line :hide 'recording)
+                         (let ((output (whisper--take-ffmpeg-output process))
+                               (file (whisper--live-stop)))
+                           (cond ((or (string-equal "finished\n" event)
+                                      ;; this is would be sane
+                                      (string-equal "terminated\n" event)
+                                      ;; but this is reality
+                                      (string-equal "exited abnormally with code 255\n" event))
+                                  (progn
+                                    (set-file-modes whisper--temp-file #o600 'nofollow)
+                                    (let ((whisper--temp-file file))
+                                      (whisper--transcribe-audio))))
+                                 ((string-match-p "exited abnormally with code [0-9]+\n" event)
+                                  (whisper--live-end)
+                                  (if whisper--ffmpeg-input-file
+                                      (error "FFmpeg failed to convert given file: %s" output)
+                                    (error "FFmpeg failed to record audio: %s" output))))))))
+      (whisper--live-start old-time))))
 
 (defun whisper--ensure-server ()
   "Ensure the whisper server is running."
@@ -936,18 +1026,51 @@ Signal an error with the server's message if there is no transcribed text."
                                    kill-ring-yank-pointer kill-ring)))
      (t (insert text)))))
 
+(defun whisper--separate (text)
+  "Return TEXT with what is needed between it and what was inserted before."
+  (cond ((not whisper--inserted) text)
+        ((string-match-p "[[:space:]]\\'" whisper--inserted) (string-trim-left text))
+        (t (substring (whisper--join whisper--inserted text) (length whisper--inserted)))))
+
 (defun whisper--insert-at-marker (text)
-  "Insert TEXT where recording was started, and place the cursor."
-  (with-current-buffer (marker-buffer whisper--marker)
-    (let (end-pos)
+  "Insert TEXT after what is already inserted, and place the cursor.
+While recording, the cursor follows the text if it was at the end of it.  When
+done, it is placed according to `whisper-return-cursor'."
+  (with-current-buffer (marker-buffer whisper--end-marker)
+    (let* ((start (marker-position whisper--end-marker))
+           (following (= (point) start))
+           (windows (cl-remove-if-not (lambda (window) (= (window-point window) start))
+                                      (get-buffer-window-list nil nil t)))
+           end-pos)
       (save-excursion
-        (goto-char whisper--marker)
+        (goto-char start)
         (whisper--insert-text text)
         (setq end-pos (point)))
-      (pcase whisper-return-cursor
-        ((or 'start 't) (goto-char whisper--marker))
-        ('end (goto-char end-pos)))
-      (run-hooks 'whisper-after-insert-hook))))
+      (set-marker whisper--end-marker end-pos)
+      (if whisper--live
+          (when following
+            (goto-char end-pos))
+        (pcase whisper-return-cursor
+          ((or 'start 't) (goto-char whisper--marker))
+          ('end (goto-char end-pos))
+          ;; Not moved, as seen from before recording
+          (_ (when (and following whisper--inserted)
+               (goto-char whisper--marker)))))
+      (when (or (not whisper--live) following)
+        (dolist (window windows)
+          (set-window-point window (point))))
+      (setq whisper--inserted text)
+      (unless whisper--live
+        (run-hooks 'whisper-after-insert-hook)))))
+
+(defun whisper--deliver-text (text)
+  "Call `whisper--text-function' with TEXT."
+  (with-current-buffer (marker-buffer whisper--end-marker)
+    (if (whisper--incremental)
+        (funcall whisper--text-function text)
+      (save-excursion
+        (goto-char whisper--marker)
+        (funcall whisper--text-function text)))))
 
 (defun whisper--handle-transcription-output (pre-processor)
   "Handle transcription output after process finishes.
@@ -961,7 +1084,7 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
         (insert text))
       ;; Before inserting the real text
       (whisper--live-end))
-    (when (= (buffer-size) 0)
+    (when (and (= (buffer-size) 0) (not whisper--inserted))
       ;; Not an error, as this is what some models return for silence
       (message "Whisper command produced no output"))
     (goto-char (point-min))
@@ -972,16 +1095,13 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
                             (save-excursion
                               (funcall f)))
                           nil)))
-    (when (> (buffer-size) 0)
+    ;; If the last part is empty, this still places the cursor
+    (when (or (> (buffer-size) 0) whisper--inserted)
       (cond
        (whisper--text-function
-        (let ((text (buffer-string)))
-          (with-current-buffer (marker-buffer whisper--marker)
-            (save-excursion
-              (goto-char whisper--marker)
-              (funcall whisper--text-function text)))))
+        (whisper--deliver-text (buffer-string)))
        (whisper-insert-text-at-point
-        (whisper--insert-at-marker (buffer-string)))
+        (whisper--insert-at-marker (whisper--separate (buffer-string))))
        (t
         (with-current-buffer
             (get-buffer-create (funcall whisper-transcription-buffer-name-function))
@@ -996,6 +1116,7 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
   "Clean up after transcription is finished or killed."
   (whisper--live-end)
   (set-marker whisper--marker nil)
+  (set-marker whisper--end-marker nil)
   (setq whisper--point-buffer nil)
   (when (get-buffer whisper--stdout-buffer-name) (kill-buffer whisper--stdout-buffer-name))
   (when (get-buffer whisper--stderr-buffer-name) (kill-buffer whisper--stderr-buffer-name))

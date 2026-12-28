@@ -212,6 +212,17 @@ Phrases that insert something are already replaced."
       (add (substring text start)))
     (delete "" (nreverse pieces))))
 
+(defun whisper-voice--performed (buffer)
+  "Finish inserting text in BUFFER.
+If recording goes on, what is said next goes where point is now."
+  (if (not (whisper-recording-p))
+      (run-hooks 'whisper-after-insert-hook)
+    (when (and (buffer-live-p buffer) (eq buffer (marker-buffer whisper--end-marker)))
+      (with-current-buffer buffer
+        (set-marker whisper--end-marker (point))
+        (when whisper--live
+          (move-overlay (whisper--live-overlay whisper--live) (point) (point)))))))
+
 (defun whisper-voice--perform (pieces marker)
   "Insert the strings and run the commands in PIECES, starting at MARKER."
   (let ((buffer (marker-buffer marker)))
@@ -228,13 +239,13 @@ Phrases that insert something are already replaced."
               (whisper-voice--act piece)
             ((error quit)
              (message "Voice command %s failed: %s" piece (error-message-string err)))))
-        (run-hooks 'whisper-after-insert-hook)))
+        (whisper-voice--performed buffer)))
      (t
       (with-current-buffer buffer
         (save-excursion
           (goto-char marker)
-          (mapc #'whisper--insert-text (cl-remove-if-not #'stringp pieces)))
-        (run-hooks 'whisper-after-insert-hook))
+          (mapc #'whisper--insert-text (cl-remove-if-not #'stringp pieces))
+          (whisper-voice--performed buffer)))
       (message "Did not run %s, as you have switched buffer"
                (mapconcat #'symbol-name (cl-remove-if #'stringp pieces) ", "))))
     (set-marker marker nil)))
@@ -246,9 +257,25 @@ See `whisper-voice-commands' and `whisper-voice-triggers'.  This is for use as
 `whisper-text-function'.  If any commands are run, the cursor stays where they
 and the text leave it, whatever `whisper-return-cursor' is."
   (let ((pieces (whisper-voice--split text)))
+    (when (stringp (car pieces))
+      (setq pieces (cons (whisper--separate (car pieces)) (cdr pieces))))
     (if (cl-every #'stringp pieces)
         (whisper--insert-at-marker (apply #'concat pieces))
-      (run-at-time 0 nil #'whisper-voice--perform pieces (point-marker)))))
+      (setq whisper--inserted (or (car (last (cl-remove-if-not #'stringp pieces)))
+                                  whisper--inserted
+                                  ""))
+      (run-at-time 0 nil #'whisper-voice--perform pieces
+                   (copy-marker whisper--end-marker)))))
+
+(defun whisper-voice--splittable-p (text)
+  "Return nil if TEXT ends with a trigger word, with the phrase still to come."
+  (let ((words (split-string (whisper-voice--normalize text))))
+    (not (member (car (last words))
+                 (mapcar #'whisper-voice--normalize
+                         (whisper-voice--for-language whisper-voice-triggers))))))
+
+;; Insert text during recording with `whisper-live-preview'
+(put 'whisper-voice-dictated 'whisper-incremental #'whisper-voice--splittable-p)
 
 (provide 'whisper-voice)
 ;;; whisper-voice.el ends here
