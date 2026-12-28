@@ -41,6 +41,11 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
           (whisper-translate nil)
           (whisper-segment-timestamps nil)
           (whisper-live-preview nil)
+          (whisper-save-recordings nil)
+          (whisper-save-recordings-format "T%Y")
+          (whisper--save-recording nil)
+          (whisper--saved-file nil)
+          (whisper--prefix nil)
           (whisper--live nil)
           (whisper--end-marker (make-marker))
           (whisper--inserted nil)
@@ -917,6 +922,114 @@ Return a list of the resulting text and the requests, first first."
   (pcase-dolist (`(,_ . ,phrases) (default-value 'whisper-voice-commands))
     (pcase-dolist (`(,_ . ,action) phrases)
       (should (or (stringp action) (commandp action))))))
+
+;;;; Saving recordings
+
+(defmacro whisper-test--with-saving (&rest body)
+  "Run BODY with recordings saved in `directory', and `stamp' as the time."
+  (declare (indent 0) (debug t))
+  `(whisper-test--with-env
+     (let* ((directory (file-name-as-directory (make-temp-file "whisper-test-" t)))
+            (stamp (format-time-string "T%Y"))
+            (whisper-save-recordings t))
+       (ignore stamp)
+       (unwind-protect (progn ,@body)
+         (delete-directory directory t)))))
+
+(defun whisper-test--record (said file &optional command)
+  "Pretend to record in a buffer for FILE, with SAID as the text.
+COMMAND is what to start it with instead of `whisper-run'.  Return the text."
+  (let ((whisper-server-mode nil)
+        (whisper-install-whispercpp nil))
+    (cl-letf (((symbol-function 'whisper--record-command)
+               (lambda (file) (list "sh" "-c" "printf audio >\"$0\"" file)))
+              ((symbol-function 'whisper-command)
+               (lambda (_file) (list "sh" "-c" said))))
+      (with-temp-buffer
+        (setq buffer-file-name file)
+        (unwind-protect
+            (progn
+              (insert "[]")
+              (goto-char 2)
+              (funcall (or command #'whisper-run))
+              (whisper-test--wait)
+              (buffer-string))
+          (set-buffer-modified-p nil)
+          (setq buffer-file-name nil))))))
+
+(ert-deftest whisper-test-save-recordings ()
+  (whisper-test--with-saving
+    (let ((file (concat directory "notes.org"))
+          (whisper-after-transcription-hook (list (lambda () (upcase-region 1 (point-max))))))
+      (should (equal (whisper-test--record "echo ' hello'" file) (format "[%s: HELLO]" stamp)))
+      (should (equal (whisper-test--contents (concat directory stamp ".wav")) "audio"))
+      ;; Never overwritten
+      (should (equal (whisper-test--record "echo more" file) (format "[%s-1: MORE]" stamp)))
+      ;; Kept if there is no text
+      (should (equal (whisper-test--record "exit 1" file) "[]"))
+      (should (equal (whisper-test--record "true" file) "[]"))
+      (should (equal (directory-files directory nil "wav")
+                     (sort (mapcar (lambda (end) (concat stamp end ".wav")) '("" "-1" "-2" "-3"))
+                           #'string<))))))
+
+(ert-deftest whisper-test-save-recordings-not ()
+  (whisper-test--with-saving
+    (let ((file (concat directory "notes.org")))
+      (should (equal (whisper-test--record "echo a" nil) "[a]"))
+      (should (equal (whisper-test--record
+                      "echo a" file (lambda () (whisper-run whisper--temp-file)))
+                     "[a]"))
+      (whisper-test--record "echo a" file #'whisper-voice-run)
+      (let ((whisper-save-recordings nil))
+        (should (equal (whisper-test--record "echo a" file) "[a]")))
+      (should-not (directory-files directory nil "wav"))
+      (let ((whisper-save-recordings-format "%Y/%m"))
+        (should-error (whisper-test--record "echo a" file)))
+      ;; The text is inserted even if saving fails
+      (let (warning)
+        (cl-letf (((symbol-function 'display-warning)
+                   (lambda (_type message &rest _) (setq warning message))))
+          (should (equal (whisper-test--record "echo a" (concat directory "none/notes.org"))
+                         "[a]")))
+        (should (string-search "Could not save the recording" warning))))))
+
+(ert-deftest whisper-test-save-recordings-indirect ()
+  (whisper-test--with-saving
+    (with-temp-buffer
+      (setq buffer-file-name (concat directory "notes.org"))
+      (let ((whisper--save-recording t)
+            (whisper--point-buffer (make-indirect-buffer (current-buffer) " *whisper-indirect*")))
+        (unwind-protect
+            (progn
+              (whisper--prepare-saving)
+              (should (equal whisper--saved-file (concat directory stamp ".wav"))))
+          (kill-buffer whisper--point-buffer)
+          (setq buffer-file-name nil))))))
+
+(ert-deftest whisper-test-save-recordings-live-preview ()
+  (dolist (function '(nil whisper-voice-dictated))
+    (whisper-test--with-saving
+      (let* ((whisper-live-preview-split 5)
+             (whisper-text-function function)
+             (run (symbol-function 'whisper-run))
+             (audio (whisper-test--audio '(3 100) '(0.2 0) '(3 101)))
+             (text
+              (cl-letf (((symbol-function 'whisper-run)
+                         (lambda (&optional arg)
+                           (setq buffer-file-name (concat directory "notes.org"))
+                           (funcall run arg)
+                           (setq buffer-file-name nil))))
+                (car (whisper-test--live
+                      audio
+                      (list (whisper-test--split-response "One." "Two.") "{\"text\":\"Two.\"}")
+                      (lambda ()
+                        (whisper-test--wait-preview " Two.")
+                        (should (equal (buffer-string) (format "[%s: One.]" stamp)))))))))
+        ;; Only once, and with all of the audio
+        (should (equal text (format "[%s: One. Two.]" stamp)))
+        (should (> (file-attribute-size
+                    (file-attributes (concat directory stamp ".wav")))
+                   (length audio)))))))
 
 ;;;; Transcribing files
 

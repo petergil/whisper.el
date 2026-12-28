@@ -160,7 +160,8 @@ recording."
   (interactive "P")
   (let ((whisper-text-function #'whisper-voice--command-spoken)
         ;; Commands are useful in read-only buffers too
-        (whisper-insert-text-at-point nil))
+        (whisper-insert-text-at-point nil)
+        (whisper-save-recordings nil))
     (whisper-run arg)))
 
 ;;;; While dictating

@@ -274,6 +274,25 @@ the text must not be split after it.  The text then belongs at
   :type '(choice (const :tag "Insert the text" nil) function)
   :group 'whisper)
 
+(defcustom whisper-save-recordings nil
+  "Whether to keep recordings, next to the file of the current buffer.
+They are named TIMESTAMP.wav, and the text then starts with \"TIMESTAMP: \",
+with the time when recording started, see `whisper-save-recordings-format'.
+
+Recordings are saved before they are transcribed, and so also if that fails.
+Nothing is saved, or added to the text, in buffers without a file, or when
+transcribing a file instead of recording.
+
+What counts is the value when recording starts, as for `whisper-text-function'."
+  :type 'boolean
+  :group 'whisper)
+
+(defcustom whisper-save-recordings-format "%Y-%m-%d_%H-%M-%S"
+  "Format of the timestamps for `whisper-save-recordings'.
+See `format-time-string'.  It is used in file names, so it cannot contain \"/\"."
+  :type 'string
+  :group 'whisper)
+
 (defcustom whisper-display-transcription-buffer t
   "Whether to display the temporary buffer with transcription.
 
@@ -363,6 +382,13 @@ This hook will be run in the original buffer the text was just inserted."
 (defvar whisper--point-buffer nil)
 (defvar whisper--text-function nil
   "Value of `whisper-text-function' when the current recording was started.")
+(defvar whisper--save-recording nil
+  "Value of `whisper-save-recordings' when the current recording was started.")
+(defvar whisper--saved-file nil
+  "Where to save the current recording, or nil to not do so.")
+(defvar whisper--prefix nil
+  "What to put before the text of this recording, or nil if there is nothing.
+It is also nil once it has been inserted.")
 (defvar whisper--compilation-buffer nil)
 
 (defvar whisper--recording-process nil)
@@ -689,7 +715,7 @@ nil if there is none."
   "Show TEXT as the preview of LIVE."
   (let ((text (string-trim-right (replace-regexp-in-string "[[:space:]]+" " " text))))
     (unless whisper--inserted
-      (setq text (string-trim-left text)))
+      (setq text (whisper--add-prefix (string-trim-left text))))
     (when (overlay-buffer (whisper--live-overlay live))
       ;; Emacs does not scroll through overlays that do not fit in the window
       (when (> (length text) 600)
@@ -744,9 +770,11 @@ Otherwise keep it in LIVE until the end."
                                             nil)))
                       (buffer-string))))
           (unless (string-empty-p text)
+            (setq text (whisper--add-prefix text))
             (if whisper--text-function
                 (whisper--deliver-text text)
               (whisper--insert-at-marker (whisper--separate text)))
+            (setq whisper--prefix nil)
             (when (marker-buffer whisper--end-marker)
               (move-overlay (whisper--live-overlay live)
                             whisper--end-marker whisper--end-marker)))))
@@ -881,6 +909,43 @@ Return the file with the audio that remains to transcribe."
       (delete-file (whisper--live-file whisper--live)))
     (setq whisper--live nil)))
 
+(defun whisper--add-prefix (text)
+  "Return TEXT after `whisper--prefix', if there is one and TEXT is not blank."
+  (if (and whisper--prefix (string-match-p "[^[:space:]]" text))
+      (concat whisper--prefix (string-trim-left text))
+    text))
+
+(defun whisper--prepare-saving ()
+  "Decide where to save the recording that is about to start, if anywhere."
+  (setq whisper--saved-file nil
+        whisper--prefix nil)
+  (when-let* ((whisper--save-recording)
+              ((not whisper--ffmpeg-input-file))
+              ;; Indirect buffers, as when capturing with Org, have no file
+              (file (buffer-file-name (or (buffer-base-buffer whisper--point-buffer)
+                                          whisper--point-buffer)))
+              (time (format-time-string whisper-save-recordings-format)))
+    (when (string-search "/" time)
+      (user-error "`whisper-save-recordings-format' cannot contain \"/\""))
+    (cl-loop for n from 0
+             for name = time then (format "%s-%d" time n)
+             for path = (expand-file-name (concat name ".wav") (file-name-directory file))
+             unless (file-exists-p path)
+             return (setq whisper--saved-file path
+                          whisper--prefix (concat name ": ")))))
+
+(defun whisper--save-recording ()
+  "Save the recording that has just ended, if it is to be saved."
+  (when whisper--saved-file
+    (condition-case err
+        (copy-file whisper--temp-file whisper--saved-file)
+      (error
+       ;; Not a message, which would be replaced at once
+       (display-warning 'whisper (format "Could not save the recording as %s: %s"
+                                         whisper--saved-file (error-message-string err)))
+       (setq whisper--prefix nil)))
+    (setq whisper--saved-file nil)))
+
 (defun whisper--record-audio ()
   "Start audio recording process in the background."
   (when (or whisper-insert-text-at-point whisper--text-function)
@@ -888,9 +953,12 @@ Return the file with the audio that remains to transcribe."
       (setq whisper--marker (point-marker)
             whisper--end-marker (point-marker))))
   (setq whisper--inserted nil)
+  (whisper--prepare-saving)
   (if whisper--ffmpeg-input-file
       (message "[*] Pre-processing media file")
-    (message "[*] Recording audio")
+    (message (if (and whisper--save-recording (not whisper--saved-file))
+                 "[*] Recording audio (not to be saved, as this buffer has no file)"
+               "[*] Recording audio"))
     (whisper--setup-mode-line :show 'recording))
   (if (string-equal whisper--ffmpeg-input-file whisper--temp-file)
       (whisper--transcribe-audio)
@@ -912,6 +980,7 @@ Return the file with the audio that remains to transcribe."
                                       (string-equal "exited abnormally with code 255\n" event))
                                   (progn
                                     (set-file-modes whisper--temp-file #o600 'nofollow)
+                                    (whisper--save-recording)
                                     (let ((whisper--temp-file file))
                                       (whisper--transcribe-audio))))
                                  ((string-match-p "exited abnormally with code [0-9]+\n" event)
@@ -1094,7 +1163,12 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
                           (with-current-buffer (get-buffer whisper--stdout-buffer-name)
                             (save-excursion
                               (funcall f)))
-                          nil)))
+                          nil))
+      (when whisper--prefix
+        (let ((text (whisper--add-prefix (buffer-string))))
+          (erase-buffer)
+          (insert text))
+        (setq whisper--prefix nil)))
     ;; If the last part is empty, this still places the cursor
     (when (or (> (buffer-size) 0) whisper--inserted)
       (cond
@@ -1455,7 +1529,8 @@ This is a dwim function that does different things depending on current state:
 	    (interrupt-process proc)))
      (t
       (setq whisper--point-buffer (current-buffer)
-            whisper--text-function whisper-text-function)
+            whisper--text-function whisper-text-function
+            whisper--save-recording whisper-save-recordings)
       (run-hooks 'whisper-before-transcription-hook)
       (when (and whisper-install-whispercpp
                  (not (memq whisper-server-mode '(openai remote))))
