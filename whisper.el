@@ -655,7 +655,8 @@ lost when the recording has ended."
 (defmacro whisper--with-session-settings (&rest body)
   "Evaluate BODY with the settings that are special for this recording.
 For what runs later than the command that started it."
-  (declare (indent 0) (debug t))
+  ;; Not t, as BODY becomes a function of its own
+  (declare (indent 0) (debug (def-body)))
   `(whisper--call-with-session-settings (lambda () ,@body)))
 
 (defun whisper--add-prefix (text)
