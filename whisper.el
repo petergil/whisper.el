@@ -616,14 +616,16 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
   (with-current-buffer (get-buffer whisper--stdout-buffer-name)
     (funcall pre-processor)
     (when (= (buffer-size) 0)
-      (error "Whisper command produced no output"))
+      ;; Not an error, as this is what some models return for silence
+      (message "Whisper command produced no output"))
     (goto-char (point-min))
-    (run-hook-wrapped 'whisper-after-transcription-hook
-                      (lambda (f)
-                        (with-current-buffer (get-buffer whisper--stdout-buffer-name)
-                          (save-excursion
-                            (funcall f)))
-                        nil))
+    (when (> (buffer-size) 0)
+      (run-hook-wrapped 'whisper-after-transcription-hook
+                        (lambda (f)
+                          (with-current-buffer (get-buffer whisper--stdout-buffer-name)
+                            (save-excursion
+                              (funcall f)))
+                          nil)))
     (when (> (buffer-size) 0)
       (if whisper-insert-text-at-point
           (with-current-buffer (marker-buffer whisper--marker)
@@ -654,7 +656,9 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
   (when (get-buffer whisper--stdout-buffer-name) (kill-buffer whisper--stdout-buffer-name))
   (when (get-buffer whisper--stderr-buffer-name) (kill-buffer whisper--stderr-buffer-name))
   (whisper--setup-mode-line :hide 'transcribing)
-  (message nil))
+  ;; Clear our progress message, but not one about the result
+  (when (string-prefix-p "[-] " (or (current-message) ""))
+    (message nil)))
 
 (defun whisper--curl-error-message (exit-code)
   "Return a description of the curl failure that resulted in EXIT-CODE."

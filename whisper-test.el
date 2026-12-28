@@ -217,9 +217,6 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
       (cl-letf (((symbol-function 'whisper-command)
                  (lambda (_file) '("printf" "\\n  some text \\n"))))
         (should (equal (whisper-test--transcribe) '("[some text]" 2))))
-      (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("true"))))
-        (should (equal (whisper-test--error #'whisper-test--transcribe)
-                       "Whisper command produced no output")))
       (cl-letf (((symbol-function 'whisper-command) (lambda (_file) '("no-such-program"))))
         (should (string-search "Couldn't find no-such-program"
                                (whisper-test--error #'whisper-test--transcribe)))))))
@@ -304,6 +301,28 @@ If STATUS is nil it never answers.  Return the requests it got, last first."
         (should (equal (car (last command)) whisper--temp-file))
         (let ((whisper--temp-file "/nonexistent.wav"))
           (should-error (whisper-replay)))))))
+
+(ert-deftest whisper-test-no-output ()
+  "Getting no text is not an error, and the message about it stays visible."
+  (whisper-test--with-env
+    (let* ((whisper-server-mode nil)
+           (whisper-install-whispercpp nil)
+           (whisper-after-transcription-hook (list (lambda () (error "Not to be run"))))
+           (output "")
+           (echo-area nil))
+      ;; There is no echo area in batch mode
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (setq echo-area (and format (apply #'format format args)))))
+                ((symbol-function 'current-message) (lambda () echo-area))
+                ((symbol-function 'whisper-command) (lambda (_file) (list "printf" output))))
+        (should (equal (whisper-test--transcribe) '("[]" 2)))
+        (should (equal echo-area "Whisper command produced no output"))
+        ;; While the progress message does not
+        (setq output "text"
+              whisper-after-transcription-hook nil)
+        (should (equal (whisper-test--transcribe) '("[text]" 2)))
+        (should-not echo-area)))))
 
 ;;;; Output
 
