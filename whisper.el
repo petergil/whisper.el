@@ -519,13 +519,34 @@ function to produce the command for the inference engine of your choice."
 (defalias 'whisper--transcribe-command 'whisper-command)
 (make-obsolete 'whisper--transcribe-command 'whisper-command "0.1.6")
 
+(defvar whisper--mode-line-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mode-line mouse-1] #'whisper-stop)
+    (define-key map [header-line mouse-1] #'whisper-stop)
+    map)
+  "Keymap for the buttons in the mode line.")
+
+(defun whisper--mode-line-button (label help)
+  "Return a button for the mode line with LABEL, and HELP as its tooltip."
+  (concat " "
+          (propertize (concat "[" label "]")
+                      'face 'font-lock-warning-face
+                      'mouse-face 'mode-line-highlight
+                      'help-echo help
+                      'local-map whisper--mode-line-map)
+          " "))
+
 (defun whisper--mode-line-indicator (phase)
   "Determine what to show in mode line depending on PHASE."
   (if (eq phase 'recording)
-      whisper--mode-line-recording-indicator
-    (if (and (not whisper-server-mode) whisper--using-whispercpp)
-        '(:eval (concat whisper--mode-line-transcribing-indicator whisper--progress-level "%%"))
-      whisper--mode-line-transcribing-indicator)))
+      (whisper--mode-line-button (concat whisper--mode-line-recording-indicator " Recording")
+                                 "mouse-1: Stop recording and transcribe")
+    (let ((label (concat whisper--mode-line-transcribing-indicator " Transcribing"))
+          (help "mouse-1: Cancel transcribing"))
+      (if (and (not whisper-server-mode) whisper--using-whispercpp)
+          `(:eval (whisper--mode-line-button
+                   (concat ,label " " whisper--progress-level "%%") ,help))
+        (whisper--mode-line-button label help)))))
 
 (defun whisper--setup-mode-line (command phase)
   "Set up PHASE appropriate indicator in the mode line.
@@ -1566,6 +1587,15 @@ This is a dwim function that does different things depending on current state:
                   (executable-find command))
               (whisper--record-audio)
             (error (format "Couldn't find %s in PATH, nor is it a file" command))))))))))
+
+;;;###autoload
+(defun whisper-stop ()
+  "Stop recording and transcribe it, or cancel transcribing after asking.
+Unlike `whisper-run', this never starts a new recording."
+  (interactive)
+  (if (or (whisper-recording-p) (whisper-transcribing-p))
+      (whisper-run)
+    (message "Not recording or transcribing")))
 
 ;;;###autoload
 (defun whisper-file ()

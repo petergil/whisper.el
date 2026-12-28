@@ -923,6 +923,56 @@ Return a list of the resulting text and the requests, first first."
     (pcase-dolist (`(,_ . ,action) phrases)
       (should (or (stringp action) (commandp action))))))
 
+;;;; Mode line
+
+(defun whisper-test--mode-line-button ()
+  "Return the text of the button in the mode line, and what clicking it runs."
+  ;; Batch mode does not format mode lines
+  (let* ((form (cadr (car global-mode-string)))
+         (string (if (eq (car-safe form) :eval) (eval (cadr form) t) form)))
+    (list (substring-no-properties string)
+          (lookup-key (get-text-property 2 'local-map string) [mode-line mouse-1])
+          (get-text-property 2 'help-echo string))))
+
+(ert-deftest whisper-test-mode-line-button ()
+  (whisper-test--with-env
+    (let ((whisper-server-mode nil)
+          (whisper-install-whispercpp nil)
+          (whisper--mode-line-recording-indicator "R")
+          (whisper--mode-line-transcribing-indicator "T"))
+      (cl-letf (((symbol-function 'whisper--record-command)
+                 (lambda (_file)
+                   (list "sh" "-c" "trap 'exit 255' INT; while :; do sleep 0.02; done")))
+                ((symbol-function 'whisper-command) (lambda (_file) (list "sleep" "30")))
+                ((symbol-function 'yes-or-no-p) #'always))
+        (with-temp-buffer
+          (whisper-run)
+          (pcase-let ((`(,text ,command ,help) (whisper-test--mode-line-button)))
+            (should (equal text " [R Recording] "))
+            (should (string-search "Stop recording" help))
+            ;; For the trap to be set
+            (sleep-for 0.2)
+            ;; From another buffer, as when clicking in another window
+            (with-temp-buffer (call-interactively command)))
+          (let ((deadline (+ (float-time) 5)))
+            (while (and (not (whisper-transcribing-p)) (< (float-time) deadline))
+              (accept-process-output nil 0.02)))
+          (pcase-let ((`(,text ,command ,help) (whisper-test--mode-line-button)))
+            (should (equal text " [T Transcribing] "))
+            (should (string-search "Cancel" help))
+            (call-interactively command))
+          (whisper-test--wait)
+          (should-not global-mode-string)
+          ;; Does not start recording
+          (whisper-stop)
+          (should-not (whisper-recording-p)))
+        (let ((whisper--using-whispercpp t)
+              (whisper--progress-level "40"))
+          (whisper--setup-mode-line :show 'transcribing)
+          (should (equal (car (whisper-test--mode-line-button)) " [T Transcribing 40%%] "))
+          (whisper--setup-mode-line :hide 'transcribing)
+          (should-not global-mode-string))))))
+
 ;;;; Saving recordings
 
 (defmacro whisper-test--with-saving (&rest body)
