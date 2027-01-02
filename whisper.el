@@ -213,6 +213,17 @@ support it: with OpenAI's own service, `whisper-1' does, but
   :type 'boolean
   :group 'whisper)
 
+(defcustom whisper-paragraph-pause nil
+  "Number of seconds of pause that start a new paragraph, or nil for never.
+This is only after what looks like the end of a sentence.  It is never done in
+terminals and EXWM windows, where a new line could run what has been said.
+
+The server has to say when words or segments were said, as for
+`whisper-segment-timestamps', and correctly so.  Some models instead say that
+there are no pauses, and then this has no effect."
+  :type '(choice (const :tag "Never" nil) number)
+  :group 'whisper)
+
 (defcustom whisper-insert-text-at-point t
   "Whether to put whisper output under point in current buffer.
 
@@ -629,6 +640,7 @@ If it is a function, it tells if the text can be split after its argument."
     whisper-openai-api-baseurl
     whisper-openai-api-key
     whisper-openai-model
+    whisper-paragraph-pause
     whisper-quantize
     whisper-return-cursor
     whisper-segment-timestamps
@@ -816,6 +828,45 @@ Segments that are not found in TEXT are ignored."
                                text))))
     text))
 
+(defconst whisper--unfinished-regexp
+  (rx word-start (or "and" "or" "but" "then" "because" "och" "eller" "men" "sedan" "att")
+      (+ (any ".!?…")) eos)
+  "Regexp for the end of what is not a sentence, although a model may think so.")
+
+(defun whisper--find-paragraphs (text segments offset)
+  "Add the property `whisper-paragraph' where paragraphs in TEXT end.
+It is on the last character before pauses of `whisper-paragraph-pause' in
+SEGMENTS, from a server's response, which start at OFFSET."
+  (when (and whisper-paragraph-pause
+             (not (and whisper--session
+                       (buffer-live-p (whisper--session-buffer whisper--session))
+                       (memq (buffer-local-value 'major-mode
+                                                 (whisper--session-buffer whisper--session))
+                             '(ghostel-mode vterm-mode eat-mode exwm-mode)))))
+    (let ((marks (and whisper--session
+                      (flatten-tree (whisper--session-marks whisper--session))))
+          (case-fold-search t))
+      (pcase-dolist (`(,position ,end ,next-start) (whisper--sentence-ends text segments))
+        (when (and (>= (- next-start end) whisper-paragraph-pause)
+                   (not (string-match-p whisper--unfinished-regexp (substring text 0 position)))
+                   ;; That pause was for something else
+                   (not (cl-some (lambda (mark) (<= end (- mark offset) next-start)) marks)))
+          (put-text-property (1- position) position 'whisper-paragraph t text))))))
+
+(defun whisper--break-paragraphs (text)
+  "Return TEXT with empty lines where `whisper--find-paragraphs' found them."
+  (let ((position 0)
+        (parts nil)
+        end)
+    (while (setq end (text-property-any position (length text) 'whisper-paragraph t text))
+      (push (substring text position (1+ end)) parts)
+      (push "\n\n" parts)
+      (setq position (string-match "[^[:space:]]\\|\\'" text (1+ end))))
+    (push (substring text position) parts)
+    (let ((text (apply #'concat (nreverse parts))))
+      (remove-text-properties 0 (length text) '(whisper-paragraph nil) text)
+      text)))
+
 (defun whisper--pre-process-json-output ()
   "Parse JSON output in current buffer and replace it in-place with text.
 Signal an error with the server's message if there is no transcribed text."
@@ -841,6 +892,9 @@ Signal an error with the server's message if there is no transcribed text."
                 (t (truncate-string-to-width (string-trim (buffer-string)) 500 nil nil t))))))
     (erase-buffer)
     (let ((segments (gethash "segments" response)))
+      (when (vectorp segments)
+        (whisper--find-paragraphs
+         text segments (if whisper--live (whisper--live-seconds whisper--live) 0)))
       (when-let* ((function (and whisper--session
                                  (whisper--session-marks-function whisper--session))))
         (funcall function text (and (vectorp segments) segments)
@@ -945,7 +999,7 @@ done, it is placed according to `whisper-return-cursor'."
 (defun whisper--insert-part (text)
   "Run hooks on TEXT, the next part of what is being said, and insert it."
   (let ((text (with-temp-buffer
-                (insert text)
+                (insert (whisper--break-paragraphs text))
                 (let ((buffer (current-buffer)))
                   (goto-char (point-min))
                   (run-hook-wrapped 'whisper-after-transcription-hook
@@ -973,6 +1027,9 @@ PRE-PROCESSOR is a function that will be called first thing on the raw output."
         (insert text))
       ;; Before inserting the real text
       (whisper--live-end))
+    (let ((text (buffer-string)))
+      (erase-buffer)
+      (insert (whisper--break-paragraphs text)))
     (when (and (= (buffer-size) 0) (not (whisper--session-inserted whisper--session)))
       ;; Not an error, as this is what some models return for silence
       (message "Whisper command produced no output"))
@@ -1124,6 +1181,7 @@ If TIMESTAMPS is non-nil, ask for the times of segments and words."
 (defun whisper--timestamps-p ()
   "Return non-nil if the times of words are needed for the current recording."
   (or whisper-segment-timestamps
+      whisper-paragraph-pause
       (and whisper--session (whisper--session-marks whisper--session))))
 
 (defun whisper--transcribe-via-openai ()

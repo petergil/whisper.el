@@ -38,6 +38,7 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
           (whisper-language "en")
           (whisper-translate nil)
           (whisper-segment-timestamps nil)
+          (whisper-paragraph-pause nil)
           (whisper-live-preview nil)
           (whisper-save-recordings nil)
           (whisper-save-recordings-format "T%Y")
@@ -631,6 +632,96 @@ sleep 0.2; echo hello"))))
           (should (equal (get-text-property 2 'whisper-end text) 1.5))
           (should (equal (get-text-property 7 'whisper-start text) 1.5))
           (should (equal (get-text-property 7 'whisper-end text) 3.0)))))))
+
+(defun whisper-test--paragraphs (text &rest times)
+  "Return TEXT with paragraphs, for segments of one word each with TIMES."
+  (let ((text (copy-sequence text)))
+    (whisper--find-paragraphs
+     text (apply #'whisper-test--segments
+                 (cl-mapcar (pcase-lambda (word `(,start ,end)) (list (list word start end)))
+                            (split-string text) times))
+     10)
+    (whisper--break-paragraphs text)))
+
+(ert-deftest whisper-test-paragraphs ()
+  (whisper-test--with-env
+    (let ((whisper-paragraph-pause 2.5))
+      (pcase-dolist (`(,text ,second . ,expected)
+                     '(("One. Two." 3.5 . "One.\n\nTwo.") ("One. Two." 3.4 . "One. Two.")
+                       ("One?\n Two." 9 . "One?\n\nTwo.")
+                       ;; Not the end of a sentence
+                       ("One Two." 9 . "One Two.") ("One, Two." 9 . "One, Two.")
+                       ("One. two." 9 . "One. two.") ("And. Two." 9 . "And. Two.")
+                       ("Och. Två." 9 . "Och. Två.") ("Sand. Two." 9 . "Sand.\n\nTwo.")))
+        (should (equal (cons text (whisper-test--paragraphs text '(0 1) (list second 10)))
+                       (cons text expected))))
+      (should (equal (whisper-test--paragraphs "A. B. C. D." '(0 1) '(4 5) '(5 6) '(9 10))
+                     "A.\n\nB. C.\n\nD."))
+      ;; Around a marked phrase
+      (dolist (case '((((12)) . "A. B.") (((5 . 12)) . "A. B.") (((10.5)) . "A.\n\nB.")))
+        (setq whisper--session (make-whisper--session :marks (car case)))
+        (should (equal (whisper-test--paragraphs "A. B." '(0 1) '(4 5)) (cdr case))))
+      ;; A new line could run a command
+      (with-temp-buffer
+        (setq whisper--session (make-whisper--session :buffer (current-buffer)))
+        (should (equal (whisper-test--paragraphs "A. B." '(0 1) '(4 5)) "A.\n\nB."))
+        (dolist (mode '(vterm-mode ghostel-mode eat-mode exwm-mode))
+          (setq major-mode mode)
+          (should (equal (whisper-test--paragraphs "A. B." '(0 1) '(4 5)) "A. B.")))))
+    (should (equal (whisper-test--paragraphs "A. B." '(0 1) '(9 10)) "A. B."))))
+
+(ert-deftest whisper-test-paragraphs-request ()
+  (whisper-test--with-env
+    (let* ((whisper-paragraph-pause 2.5)
+           text
+           (request (car (whisper-test--serve
+                          "200 OK"
+                          "{\"text\":\" One. Two.\",\"segments\":[\
+{\"text\":\" One.\",\"start\":0,\"end\":1},{\"text\":\" Two.\",\"start\":4,\"end\":5}]}"
+                          (lambda (url)
+                            (let ((whisper-openai-api-baseurl url))
+                              (setq text (car (whisper-test--transcribe)))))))))
+      ;; Also when only set for this recording
+      (should (equal (assq 'whisper-paragraph-pause (whisper--special-settings))
+                     '(whisper-paragraph-pause . 2.5)))
+      (should (whisper-test--field-p "response_format" "verbose_json" request))
+      (should (equal text "[ One.\n\nTwo.]"))
+      (should-not (text-property-any 0 (length text) 'whisper-paragraph t text)))))
+
+(ert-deftest whisper-test-paragraphs-live ()
+  :tags '(:slow)
+  ;; The pause can be where the recording is split.  Without a split, or if the
+  ;; text cannot be inserted yet, it is kept until the end.
+  (pcase-dolist (`(,split ,at-point ,during ,preview)
+                 '((5 t "[One.\n\n]" "Two.") (nil t "[]" "One.\n\nTwo.")
+                   (5 nil "[]" "One.\n\nTwo.")))
+    (whisper-test--with-env
+      (let* ((whisper-paragraph-pause 2.5)
+             (whisper-live-preview-split split)
+             (whisper-insert-text-at-point at-point)
+             (whisper-display-transcription-buffer nil)
+             (whisper-transcription-buffer-name-function (lambda () " *whisper-test-text*"))
+             (both (json-serialize '(:text "One. Two."
+                                     :segments [(:text "One." :start 0 :end 1)
+                                                (:text "Two." :start 4 :end 5)])))
+             (result (car (whisper-test--live
+                           (whisper-test--audio '(2 100) '(2 0) '(4 101))
+                           (if split (list both "{\"text\":\" Two.\"}") (list both))
+                           (lambda ()
+                             (let ((deadline (+ (float-time) 10)))
+                               (while (not (equal (string-trim-left
+                                                   (or (whisper-test--preview) ""))
+                                                  preview))
+                                 (when (> (float-time) deadline)
+                                   (error "Preview is %S" (whisper-test--preview)))
+                                 (accept-process-output nil 0.02)))
+                             (should (equal (buffer-string) during)))))))
+        (unless at-point
+          (should (equal result "[]"))
+          (with-current-buffer " *whisper-test-text*"
+            (setq result (format "[%s]" (buffer-string)))
+            (kill-buffer)))
+        (should (equal result "[One.\n\nTwo.]"))))))
 
 (ert-deftest whisper-test-cursor-and-hooks ()
   (whisper-test--with-env

@@ -29,8 +29,10 @@
 ;; From whisper.el, which cannot be required here as it requires this
 (declare-function whisper--add-prefix "whisper" (text))
 (declare-function whisper--add-timestamps "whisper" (text segments offset &optional last))
+(declare-function whisper--break-paragraphs "whisper" (text))
 (declare-function whisper--call-with-session-settings "whisper" (function))
 (declare-function whisper--ensure-server "whisper" ())
+(declare-function whisper--find-paragraphs "whisper" (text segments offset))
 (declare-function whisper--incremental "whisper" ())
 (declare-function whisper--insert-part "whisper" (text))
 (declare-function whisper--join "whisper" (before after))
@@ -198,17 +200,15 @@ Times from the server are not exact, and could be in the middle of a word."
                       (append words nil)
                     (list segment))))
 
-(defun whisper--find-split (text segments seconds)
-  "Find the last sentence in TEXT that has certainly ended.
-SEGMENTS are from the server's response, for SECONDS of audio.  Return the
-position in TEXT after the sentence and the time between it and the next, or
-nil if there is none."
-  (let ((units (whisper--timed-units segments))
-        (case-fold-search nil)
+(defun whisper--sentence-ends (text segments)
+  "Return where there are sentences with another after them in TEXT.
+SEGMENTS are from the server's response.  The value is a list of the position
+after each sentence, the time when it ended and the time when the next started."
+  (let ((case-fold-search nil)
         (position 0)
-        best)
+        found)
     (cl-loop
-     for (unit next) on units
+     for (unit next) on (whisper--timed-units segments)
      for part = (string-trim (or (gethash "word" unit) (gethash "text" unit) ""))
      for start = (and (not (string-empty-p part))
                       (string-match (regexp-quote part) text position))
@@ -224,12 +224,22 @@ nil if there is none."
             (let ((char (aref text (match-beginning 1)))
                   (end (gethash "end" unit))
                   (next-start (gethash "start" next)))
-              ;; Lower case is after an abbreviation.  The last words may still
-              ;; change when more is said.
-              (when (and (= char (upcase char))
-                         (numberp end) (numberp next-start)
-                         (< 1 (/ (+ end next-start) 2.0) (- seconds 2)))
-                (setq best (cons position (/ (+ end next-start) 2.0))))))))
+              ;; Lower case is after an abbreviation
+              (when (and (= char (upcase char)) (numberp end) (numberp next-start))
+                (push (list position end next-start) found))))))
+    (nreverse found)))
+
+(defun whisper--find-split (text segments seconds)
+  "Find the last sentence in TEXT that has certainly ended.
+SEGMENTS are from the server's response, for SECONDS of audio.  Return the
+position in TEXT after the sentence and the time between it and the next, or
+nil if there is none."
+  (let (best)
+    (pcase-dolist (`(,position ,end ,next-start) (whisper--sentence-ends text segments))
+      (let ((middle (/ (+ end next-start) 2.0)))
+        ;; The last words may still change when more is said
+        (when (< 1 middle (- seconds 2))
+          (setq best (cons position middle)))))
     best))
 
 ;;;; Preview
@@ -241,6 +251,7 @@ nil if there is none."
          (preview (and (symbolp text-function) (get text-function 'whisper-preview))))
     (unless (whisper--session-inserted whisper--session)
       (setq text (whisper--add-prefix (string-trim-left text))))
+    (setq text (whisper--break-paragraphs text))
     (when preview
       (setq text (funcall preview text)))
     (when (overlay-buffer (whisper--live-overlay live))
@@ -354,6 +365,9 @@ says so, or if LONG is non-nil after any sentence."
                                           (/ (length audio)
                                              (float whisper--bytes-per-second)))))
          (incremental (whisper--incremental)))
+    (when (vectorp segments)
+      ;; Before the marks are used up
+      (whisper--find-paragraphs text segments (whisper--live-seconds live)))
     (when (and split (functionp incremental)
                (not (funcall incremental (substring text 0 (car split)))))
       (setq split nil))
