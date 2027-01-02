@@ -36,6 +36,12 @@
 (require 'subr-x)
 (require 'whisper)
 
+(declare-function org-current-level "org" ())
+(declare-function org-do-demote "org" ())
+(declare-function org-do-promote "org" ())
+(declare-function org-get-valid-level "org-macs" (level &optional change))
+(declare-function org-insert-heading "org" (&optional arg invisible-ok level))
+
 (defcustom whisper-voice-commands
   '(("en"
      ("new line" . "\n")
@@ -59,6 +65,48 @@ in phrases do not matter."
                 :value-type (alist :key-type (string :tag "Phrase")
                                    :value-type (choice (string :tag "Insert")
                                                        (function :tag "Command"))))
+  :group 'whisper)
+
+(defcustom whisper-voice-mode-commands
+  '((org-mode
+     ("en"
+      ("new section" . whisper-voice-org-section)
+      ("new subsection" . whisper-voice-org-subsection)
+      ("new item" . "\n- "))
+     ("sv"
+      ("nytt avsnitt" . whisper-voice-org-section)
+      ("nytt underavsnitt" . whisper-voice-org-subsection)
+      ("ny punkt" . "\n- ")))
+    (markdown-mode
+     ("en"
+      ("new section" . "\n\n## ")
+      ("new subsection" . "\n\n### ")
+      ("new item" . "\n- "))
+     ("sv"
+      ("nytt avsnitt" . "\n\n## ")
+      ("nytt underavsnitt" . "\n\n### ")
+      ("ny punkt" . "\n- ")))
+    (markdown-ts-mode
+     ("en"
+      ("new section" . "\n\n## ")
+      ("new subsection" . "\n\n### ")
+      ("new item" . "\n- "))
+     ("sv"
+      ("nytt avsnitt" . "\n\n## ")
+      ("nytt underavsnitt" . "\n\n### ")
+      ("ny punkt" . "\n- "))))
+  "Phrases to say in some major modes, for each language, and what they do.
+For each mode, this is as `whisper-voice-commands', which still applies for
+other phrases.  Modes that are derived from a mode have its phrases too, but
+their own take precedence.
+
+The mode is that of the buffer where recording was started."
+  :type '(alist :key-type (symbol :tag "Major mode")
+                :value-type
+                (alist :key-type (choice (const :tag "Any language" t) string)
+                       :value-type (alist :key-type (string :tag "Phrase")
+                                          :value-type (choice (string :tag "Insert")
+                                                              (function :tag "Command")))))
   :group 'whisper)
 
 (defcustom whisper-voice-triggers '(("en" . "computer") ("sv" . "dator"))
@@ -103,10 +151,26 @@ After this, using it again instead marks the start of another phrase."
   "Return PHRASE in lower case and with only single spaces between words."
   (string-trim (replace-regexp-in-string "[^[:alnum:]]+" " " (downcase phrase))))
 
+(defun whisper-voice--modes ()
+  "Return the major mode where recording was started and those it derives from.
+The closest ones are first."
+  (let* ((buffer (and whisper--session (whisper--session-buffer whisper--session)))
+         (mode (buffer-local-value 'major-mode
+                                   (if (buffer-live-p buffer) buffer (current-buffer)))))
+    (if (fboundp 'derived-mode-all-parents)
+        (derived-mode-all-parents mode)
+      (cl-loop while mode collect mode
+               do (setq mode (get mode 'derived-mode-parent))))))
+
 (defun whisper-voice--phrases ()
-  "Return an alist of normalized phrases and what they do."
-  (cl-loop for (phrase . action) in (apply #'append (whisper-voice--for-language
-                                                     whisper-voice-commands))
+  "Return an alist of normalized phrases and what they do.
+If a phrase is there more than once, the first one counts."
+  (cl-loop for (phrase . action)
+           in (apply #'append
+                     (append (cl-loop for mode in (whisper-voice--modes)
+                                      append (whisper-voice--for-language
+                                              (alist-get mode whisper-voice-mode-commands)))
+                             (whisper-voice--for-language whisper-voice-commands)))
            for normalized = (whisper-voice--normalize phrase)
            unless (string-empty-p normalized)
            collect (cons normalized action)))
@@ -174,6 +238,38 @@ Otherwise insert what was heard, as it is what was said."
 (defun whisper-voice--selected-p (buffer)
   "Non-nil if BUFFER is the one in the selected window."
   (eq buffer (window-buffer (selected-window))))
+
+;;;; Commands for Org
+
+(defvar whisper-voice--start nil
+  "Marker for where the dictation that a command is in started, or nil.")
+
+(defun whisper-voice--org-heading (change)
+  "Insert an Org heading, CHANGE levels below that where dictation started.
+Otherwise a heading after a subsection would be one too."
+  (let ((level (org-get-valid-level
+                (or (save-excursion
+                      (when (and whisper-voice--start
+                                 (eq (marker-buffer whisper-voice--start) (current-buffer)))
+                        (goto-char whisper-voice--start))
+                      (org-current-level))
+                    1)
+                change)))
+    (org-insert-heading)
+    (while (< (org-current-level) level)
+      (org-do-demote))
+    (while (> (org-current-level) level)
+      (org-do-promote))))
+
+(defun whisper-voice-org-section ()
+  "Insert an Org heading of the same level as where dictation started."
+  (interactive)
+  (whisper-voice--org-heading 0))
+
+(defun whisper-voice-org-subsection ()
+  "Insert an Org heading one level below that where dictation started."
+  (interactive)
+  (whisper-voice--org-heading 1))
 
 ;;;; Only a phrase
 
@@ -297,7 +393,7 @@ Phrases that insert something are already replaced."
                  before))
           (if string-p (add action) (push action pieces))
           ;; No space first on a line, or doubled by leaving out a command
-          (setq position (if (or (not string-p) (string-suffix-p "\n" action))
+          (setq position (if (or (not string-p) (string-match-p "[[:space:]]\\'" action))
                              (string-match "[^ \t\n]\\|\\'" text end)
                            end))))
       (add (substring text position)))
@@ -330,9 +426,11 @@ If recording goes on, what is said next goes where point is now."
     (widen))
   (goto-char marker))
 
-(defun whisper-voice--perform (pieces marker)
-  "Insert the strings and run the commands in PIECES, starting at MARKER."
-  (let ((buffer (marker-buffer marker)))
+(defun whisper-voice--perform (pieces marker &optional start)
+  "Insert the strings and run the commands in PIECES, starting at MARKER.
+START is a marker for where the whole dictation started."
+  (let ((buffer (marker-buffer marker))
+        (whisper-voice--start start))
     (cond
      ((not (buffer-live-p buffer))
       (whisper--rescue (whisper-voice--strings pieces))
@@ -369,7 +467,9 @@ If recording goes on, what is said next goes where point is now."
             (whisper-voice--performed buffer))))
       (message "Did not run %s, as you have switched buffer"
                (mapconcat #'whisper-voice--name (cl-remove-if #'stringp pieces) ", "))))
-    (set-marker marker nil)))
+    (set-marker marker nil)
+    (when start
+      (set-marker start nil))))
 
 ;;;###autoload
 (defun whisper-voice-dictated (text)
@@ -391,7 +491,9 @@ and the text leave it, whatever `whisper-return-cursor' is."
                 (whisper--session-inserted whisper--session)
                 ""))
       (run-at-time 0 nil #'whisper-voice--perform pieces
-                   (copy-marker (whisper--session-end-marker whisper--session))))))
+                   (copy-marker (whisper--session-end-marker whisper--session))
+                   ;; The session may have ended by then
+                   (copy-marker (whisper--session-marker whisper--session))))))
 
 (defun whisper-voice--splittable-p (text)
   "Return nil if TEXT ends with a trigger word, with the phrase still to come."

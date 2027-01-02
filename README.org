@@ -197,6 +197,13 @@ With =whisper-live-preview=, the preview shows what phrases insert, such as new 
 - =whisper-voice-live-commands=: Commands that are safe to run at once like that (default =save-buffer= and =undo=).
 - =whisper-voice-mark-seconds=: How long after the first press that another one marks the end of the phrase, and not the start of a new one (default =5=).
 - =whisper-voice-commands=: The phrases for each language, and the command they run or the text they insert.
+- =whisper-voice-mode-commands=: Phrases for some major modes, which take precedence over those above. By default, there are "new section", "new subsection" and "new item" (in Swedish "nytt avsnitt", "nytt underavsnitt" and "ny punkt") for headings and lists in Org and Markdown. In Org, a new section has the same level as where you started dictating, and a subsection is one level below that. In Markdown, they are always of level 2 and 3. To add one:
+
+  #+begin_src elisp
+(with-eval-after-load 'whisper-voice
+  (push '("new checkbox" . "\n- [ ] ")
+        (alist-get "en" (alist-get 'org-mode whisper-voice-mode-commands) nil nil #'equal)))
+  #+end_src
 - =whisper-voice-triggers=: The trigger word for each language, by default "computer" in English and "dator" in Swedish.
 - =whisper-voice-confirm-commands=: Commands to always ask about first.
 

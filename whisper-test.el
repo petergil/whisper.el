@@ -1337,6 +1337,7 @@ Return a list of the resulting text and the requests, first first."
            (whisper-install-whispercpp nil)
            (whisper-test--ran nil)
            (whisper-voice-confirm-commands nil)
+           (whisper-voice-mode-commands nil)
            (whisper-voice-triggers '(("en" . "computer") ("sv" . "dator")))
            (whisper-voice-commands
             '(("en" ("Do it" . whisper-test--command) ("do it now" . "NOW") ("new line" . "\n"))
@@ -1515,8 +1516,128 @@ Return a list of the resulting text and the requests, first first."
     (let ((whisper-language "sv"))
       (should (equal (whisper-voice--split "Dator, Ångra det. Hej") '(whisper-test--command "Hej"))))))
 
+(defvar org-blank-before-new-entry)
+
+(define-derived-mode whisper-test-parent-mode text-mode "Parent")
+(define-derived-mode whisper-test-child-mode whisper-test-parent-mode "Child")
+
+(ert-deftest whisper-test-voice-mode-commands ()
+  (whisper-test--with-voice ""
+    (let ((whisper-voice-mode-commands
+           '((whisper-test-parent-mode ("en" ("new line" . "P") ("only parent" . "Q"))
+                                       ("sv" ("ny rad" . "S")))
+             (whisper-test-child-mode ("en" ("new line" . "C"))))))
+      (pcase-dolist (`(,mode ,line ,parent)
+                     '((whisper-test-parent-mode "P" "Q") (whisper-test-child-mode "C" "Q")
+                       (text-mode "\n" nil)))
+        (funcall mode)
+        (setq whisper--session (make-whisper--session :buffer (current-buffer)))
+        (dolist (from-elsewhere '(t nil))
+          (with-temp-buffer
+            ;; Without a recording, it is the current buffer that counts
+            (unless from-elsewhere
+              (funcall mode)
+              (setq whisper--session nil))
+            (let ((phrases (whisper-voice--phrases)))
+              (should (equal (list mode (cdr (assoc "new line" phrases))
+                                   (cdr (assoc "only parent" phrases)))
+                             (list mode line parent)))
+              ;; The others still work, and not those for another language
+              (should (eq (cdr (assoc "do it" phrases)) #'whisper-test--command))
+              (should-not (assoc "ny rad" phrases)))))))))
+
+(ert-deftest whisper-test-voice-new-section ()
+  (require 'org)
+  (dolist (marked '(t nil))
+    (pcase-dolist (`(,mode ,language ,expected)
+                   '((org-mode "en" "* A\nOne.\n* Two.") (org-mode "sv" "* A\nOne.\n* Two.")
+                     (markdown-mode "en" "* A\nOne.\n\n## Two.")
+                     (text-mode "en" "* A\nOne. New section. Two.")))
+      (whisper-test--with-voice ""
+        (let* ((whisper-voice-mode-commands
+                (default-toplevel-value 'whisper-voice-mode-commands))
+               (whisper-language language)
+               (phrase (if (equal language "sv") "Nytt avsnitt." "New section."))
+               (text (concat "One. " phrase " Two."))
+               (org-blank-before-new-entry '((heading . nil))))
+          (insert "* A\n")
+          (if (eq mode 'org-mode) (org-mode) (setq major-mode mode))
+          (setq whisper--session (make-whisper--session :buffer (current-buffer)))
+          (set-marker (whisper--session-marker whisper--session) (point))
+          (set-marker (whisper--session-end-marker whisper--session) (point))
+          (if marked
+              (let ((segments (whisper-test--segments '(("One." 0 1)) (list (list phrase 2 3))
+                                                      '(("Two." 4 5)))))
+                (setf (whisper--session-marks whisper--session) '((1.5)))
+                ;; As when it comes from the server
+                (with-temp-buffer (whisper-voice--find-marked text segments 0))
+                (whisper-voice--dictated-marks text))
+            (whisper-voice-dictated
+             (if (eq mode 'text-mode) text
+               (string-replace phrase (concat (if (equal language "sv") "Dator, " "Computer, ")
+                                              phrase)
+                               text))))
+          (sit-for 0.02)
+          (should (equal (list mode language marked
+                               (replace-regexp-in-string " +$" "" (buffer-string)))
+                         (list mode language marked expected))))))))
+
+(ert-deftest whisper-test-voice-sections-and-items ()
+  (require 'org)
+  (pcase-dolist
+      (`(,mode ,language ,expected)
+       '((org-mode "en" "* A\n** B\nOne\n- two\n- three\n** Four\n*** Five\n*** Six\n** Seven")
+         (org-mode "sv" "* A\n** B\nOne\n- two\n- three\n** Four\n*** Five\n*** Six\n** Seven")
+         (markdown-mode "en" "* A\n** B\nOne\n- two\n- three\n\n## Four\n\n### Five\n\n### Six\n\n## Seven")
+         (markdown-ts-mode "sv" "* A\n** B\nOne\n- two\n- three\n\n## Four\n\n### Five\n\n### Six\n\n## Seven")))
+    (whisper-test--with-voice ""
+      (let* ((whisper-voice-mode-commands (default-toplevel-value 'whisper-voice-mode-commands))
+             (whisper-language language)
+             (org-blank-before-new-entry '((heading . nil)))
+             (text "One computer, new item. two computer, new item, three Computer. New section. \
+Four computer new subsection Five computer new subsection Six computer new section Seven"))
+        (when (equal language "sv")
+          (pcase-dolist (`(,from . ,to) '(("computer" . "dator") ("new item" . "ny punkt")
+                                          ("new section" . "nytt avsnitt")
+                                          ("new subsection" . "nytt underavsnitt")))
+            (setq text (replace-regexp-in-string from to text))))
+        (insert "* A\n** B\n")
+        (if (eq mode 'org-mode) (org-mode) (setq major-mode mode))
+        (setq whisper--session (make-whisper--session :buffer (current-buffer)))
+        (set-marker (whisper--session-marker whisper--session) (point))
+        (set-marker (whisper--session-end-marker whisper--session) (point))
+        (whisper-voice-dictated text)
+        ;; As when transcribing is done, which is before commands run
+        (whisper--cleanup-transcription)
+        (sit-for 0.02)
+        (should (equal (list mode (replace-regexp-in-string " +$" "" (buffer-string)))
+                       (list mode expected)))
+        ;; Some are similar, but none is taken for another
+        (let ((phrases (whisper-voice--phrases)))
+          (dolist (phrase phrases)
+            (should (equal (whisper-voice--closest (car phrase) phrases) phrase))))))))
+
+;; On their own, without anything dictated
+(ert-deftest whisper-test-voice-org-sections ()
+  (require 'org)
+  (let ((org-blank-before-new-entry '((heading . nil))))
+    (pcase-dolist (`(,before ,command ,expected)
+                   '(("" whisper-voice-org-section "* ") ("" whisper-voice-org-subsection "** ")
+                     ("* A\n*** B" whisper-voice-org-section "* A\n*** B\n*** ")
+                     ("* A\n*** B" whisper-voice-org-subsection "* A\n*** B\n**** ")))
+      (with-temp-buffer
+        (org-mode)
+        (insert before)
+        (call-interactively command)
+        (should (equal (list before (buffer-string)) (list before expected)))
+        (should (eobp))))))
+
 (ert-deftest whisper-test-voice-default-commands ()
-  (pcase-dolist (`(,_ . ,phrases) (default-value 'whisper-voice-commands))
+  (require 'org)
+  (pcase-dolist (`(,_ . ,phrases)
+                 (append (default-value 'whisper-voice-commands)
+                         (apply #'append
+                                (mapcar #'cdr (default-value 'whisper-voice-mode-commands)))))
     (pcase-dolist (`(,_ . ,action) phrases)
       (should (or (stringp action) (commandp action))))))
 
