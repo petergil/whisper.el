@@ -67,19 +67,19 @@ This is the default, and works without a server. whisper.cpp and a model are ins
 
 See [[file:docs/whisper-cpp.org][Using whisper.cpp]] for its settings, and how to make it faster.
 
-**** What needs a server
+**** What works with each setup
 :PROPERTIES:
-:CUSTOM_ID: what-needs-a-server
+:CUSTOM_ID: what-works-with-each-setup
 :END:
 
-|                                               | whisper.cpp directly | =local= or =remote= server | =openai= API      |
-|-----------------------------------------------+----------------------+----------------------------+-------------------|
-| Dictation, files, translation, trigger words  | yes                  | yes                        | yes               |
-| Live preview                                  | no                   | yes                        | yes               |
-| Splitting, paragraphs, commands marked by key | no                   | if it gives times          | if it gives times |
-| Meetings and subtitles                        | no                   | no                         | if it gives times |
+| Feature                                       | whisper.cpp directly (default) | whisper.cpp as a server (=local= or =remote=) | OpenAI compatible server (=openai=) |
+|-----------------------------------------------+--------------------------------+-----------------------------------------------+-------------------------------------|
+| Dictation, files, translation, trigger words  | works                          | works                                         | works                               |
+| Live preview                                  | not available                  | works                                         | works                               |
+| Splitting, paragraphs, commands marked by key | not available                  | depends on the model                          | depends on the model                |
+| Meetings and subtitles                        | not available                  | not available                                 | depends on the model                |
 
-The last two need [[file:docs/servers.org][a model that says when words were said]].
+Where it depends on the model, that has to [[file:docs/servers.org][say when words were said]].
 
 *** Usage
 
