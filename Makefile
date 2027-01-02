@@ -17,9 +17,9 @@ test-python:
 
 # Not whisper-languages.el, which has no code to run
 coverage:
-	$(EMACS) -Q --batch -L . -l scripts/coverage.el whisper.el whisper-cpp.el whisper-segments.el whisper-live.el \
-		whisper-voice.el whisper-voice-commands.el whisper-voice-mark.el \
-		whisper-transcribe.el
+	$(EMACS) -Q --batch -L . -L test -l scripts/coverage.el whisper.el whisper-cpp.el \
+		whisper-segments.el whisper-live.el whisper-voice.el \
+		whisper-voice-commands.el whisper-voice-mark.el whisper-transcribe.el
 
 lint: lint-shellcheck lint-emacs lint-python
 
@@ -27,7 +27,7 @@ lint-shellcheck:
 	$(SHELLCHECK) scripts/*.sh .hooks/*
 
 lint-emacs:
-	$(EMACS) -Q --batch -L . -l scripts/lint.el *.el scripts/*.el
+	$(EMACS) -Q --batch -L . -L test -l scripts/lint.el *.el test/*.el scripts/*.el
 
 lint-python:
 	$(RUFF) check --no-cache scripts

@@ -59,7 +59,7 @@ testcover in symbol properties."
   (let ((inhibit-message t))
     (dolist (file files)
       (testcover-start (expand-file-name file)))
-    (load (expand-file-name "whisper-test.el"))
+    (mapc #'load (directory-files (expand-file-name "test") t "\\`[^.].*\\.el\\'"))
     (setq stats (ert-run-tests-batch)))
   (mapc #'whisper-coverage--report files)
   (unless (zerop (ert-stats-skipped stats))

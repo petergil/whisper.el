@@ -16,13 +16,18 @@ out=$(mktemp -d) || exit 2
 trap 'rm -rf "$out"' EXIT
 trap 'kill $(jobs -p) 2>/dev/null; wait; exit 130' INT TERM
 
+files=()
+for file in test/*.el; do
+    files+=(-l "$file")
+done
+
 pids=()
 for ((i = 0; i < jobs; i++)); do
     # Its own directory for temporary files, also removed when interrupted
     mkdir "$out/tmp$i"
     TMPDIR=$out/tmp$i SHARD=$i JOBS=$jobs "${EMACS:-emacs}" -Q --batch \
-        --eval '(setq load-prefer-newer t)' -L . -l whisper-test.el \
-        -l scripts/run-shard.el >"$out/$i.log" 2>&1 &
+        --eval '(setq load-prefer-newer t)' -L . -L test \
+        "${files[@]}" -l scripts/run-shard.el >"$out/$i.log" 2>&1 &
     pids+=($!)
 done
 
