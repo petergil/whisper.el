@@ -91,7 +91,7 @@ The last two need [[file:docs/servers.org][a model that says when words were sai
 
 While whisper.cpp or a model is installed, or text is transcribed, =whisper-run= and =whisper-file= cancel that.
 
-_Note for MacOS users_: If whisper.el is failing silently, it might be because Emacs doesn't have the permission to use the Mic. Follow one of the [[https://github.com/natrys/whisper.el/wiki/MacOS-Configuration#grant-emacs-permission-to-use-mic][recipes]] in wiki to grant it explicitly.
+*Note for MacOS users*: If whisper.el is failing silently, it might be because Emacs doesn't have the permission to use the Mic. Follow one of the [[https://github.com/natrys/whisper.el/wiki/MacOS-Configuration#grant-emacs-permission-to-use-mic][recipes]] in wiki to grant it explicitly.
 
 *** Documentation
 

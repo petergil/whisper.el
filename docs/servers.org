@@ -23,7 +23,7 @@ When =whisper-server-mode= is set to =openai=, whisper.el will use OpenAI's offi
 
 A server on your own computer, such as lemonade, is also used in this mode, see the example in the [[file:../README.org][README]]. That has no charges or privacy issues.
 
-_Note_: For other services, you need to bring your API key (which will incur charges). Non-local services also have privacy issues.
+*Note*: For other services, you need to bring your API key (which will incur charges). Non-local services also have privacy issues.
 
 To use OpenAI API compatible server mode:
 

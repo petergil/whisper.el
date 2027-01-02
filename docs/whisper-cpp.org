@@ -4,7 +4,7 @@
 
 [[https://github.com/ggerganov/whisper.cpp][whisper.cpp]] runs on your own computer. It is the default, and whisper.el can install it. You need Git, a C++ compiler and CMake to build it.
 
-_Note_: This is the least tested setup in this fork, which is mostly used with a server, but it should still work.
+*Note*: This is the least tested setup in this fork, which is mostly used with a server, but it should still work.
 
 You do not need any of this if you [[file:servers.org][use another server]], such as lemonade.
 
