@@ -1770,9 +1770,9 @@ Four computer new subsection Five computer new subsection Six computer new secti
                          (found (whisper-voice--find-marked text segments 0 split)))
                     (and found
                          (mapcar (lambda (piece)
-                                   (if (whisper-voice--call-p piece)
-                                       (list (whisper-voice--call-text piece)
-                                             (whisper-voice--call-heard piece))
+                                   (if (whisper-voice--spoken-p piece)
+                                       (list (whisper-voice--spoken-text piece)
+                                             (whisper-voice--spoken-heard piece))
                                      piece))
                                  (let ((whisper-voice-triggers nil))
                                    (whisper-voice--split text)))))))
@@ -1803,7 +1803,7 @@ Four computer new subsection Five computer new subsection Six computer new secti
                                                     '((" Nota" 2 3) (" a" 3 4) (" b." 4 5)))
                        0)
                       (cadr (whisper-voice--split text)))))
-        (should (equal (whisper-voice--unsure-heard piece) "Nota a b."))
+        (should (equal (whisper-voice--spoken-heard piece) "Nota a b."))
         (dolist (answer '(t nil))
           (erase-buffer)
           (setq whisper-test--texts nil)
@@ -1839,7 +1839,15 @@ Four computer new subsection Five computer new subsection Six computer new secti
                       (copy-sequence "Note a b. C")
                       (whisper-test--segments '(("Note" 2 3) (" a" 3 4) (" b." 4 5)) '((" C" 7 8)))
                       0 'preview)
-                     (and whisper-voice-live-commands '(9 . 6)))))))
+                     (and whisper-voice-live-commands '(9 . 6)))))
+    ;; But not if it is only close to one
+    (let ((whisper-voice-live-commands '(whisper-test--take whisper-test--command)))
+      (setf (whisper--session-marks whisper--session) (list (cons 1.5 6)))
+      (dolist (word '("Nota" "Do in"))
+        (should-not (whisper-voice--find-marked
+                     (concat word " b. C")
+                     (whisper-test--segments `((,word 2 3) (" b." 4 5)) '((" C" 7 8)))
+                     0 'preview))))))
 
 (ert-deftest whisper-test-voice-next-part ()
   ;; No extra space first on a line, or after one, in what is said next
@@ -1934,6 +1942,19 @@ BEFORE is there first.  \"|\" in it, and in the value, is where point is."
             (sit-for 0.02)
             (should (equal (buffer-string) (format "A b. %sc d%s. E f." marker marker)))))))))
 
+(ert-deftest whisper-test-voice-markdown-separate ()
+  ;; As the README says to add phrases
+  (dolist (mode '(markdown-mode markdown-ts-mode))
+    (let ((whisper-voice-mode-commands
+           (eval (car (get 'whisper-voice-mode-commands 'standard-value)) t)))
+      (push '("x" . "y")
+            (alist-get "en" (alist-get mode whisper-voice-mode-commands) nil nil #'equal))
+      (should-not (assoc "x" (cdr (assoc "en" whisper-voice--markdown-commands))))
+      (dolist (other '(markdown-mode markdown-ts-mode))
+        (should (eq (and (assoc "x" (cdr (assoc "en" (alist-get other whisper-voice-mode-commands))))
+                         t)
+                    (eq other mode)))))))
+
 (ert-deftest whisper-test-voice-markdown-footnote ()
   (should (equal (whisper-test--after-call
                   nil "One. |" #'whisper-voice-markdown-footnote "a b." "c")
@@ -1953,9 +1974,9 @@ SEGMENTS are as for `whisper-test--segments', and SPLIT is where to split."
   (let ((text (copy-sequence text)))
     (when (whisper-voice--find-marked text (apply #'whisper-test--segments segments) 10 split)
       (mapcar (lambda (piece)
-                (if (whisper-voice--unsure-p piece)
-                    (list (whisper-voice--unsure-heard piece)
-                          (car (whisper-voice--unsure-phrase piece)))
+                (if (whisper-voice--spoken-p piece)
+                    (list (whisper-voice--spoken-heard piece)
+                          (whisper-voice--spoken-phrase piece))
                   piece))
               (whisper-voice--split text)))))
 
@@ -2057,7 +2078,7 @@ SEGMENTS are as for `whisper-test--segments', and SPLIT is where to split."
 (ert-deftest whisper-test-voice-unsure ()
   (dolist (answer '(t nil quit))
     (whisper-test--with-voice ""
-      (let ((unsure (make-whisper-voice--unsure :heard "Nu line." :phrase '("new line" . "\n")))
+      (let ((unsure (make-whisper-voice--spoken :heard "Nu line." :phrase "new line" :action "\n" :unsure t))
             question)
         (cl-letf (((symbol-function 'y-or-n-p)
                    (lambda (prompt)
@@ -2171,7 +2192,7 @@ SEGMENTS are as for `whisper-test--segments', and SPLIT is where to split."
     (should (equal (whisper-voice--preview-marks "Computer, new line.") "Computer, new line."))
     (should (equal (whisper-voice--preview
                     (concat "One. " (propertize "Du it." 'whisper-voice-mark
-                                                (list (make-whisper-voice--unsure :heard "Du it.")))
+                                                (list (make-whisper-voice--spoken :heard "Du it." :unsure t)))
                             " Two."))
                    "One. Du it. Two."))))
 
