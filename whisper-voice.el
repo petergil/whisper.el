@@ -844,16 +844,16 @@ WORDS are those in TEXT, and FIRST is the index after the phrase."
                      return n)
             end)))))
 
-(defun whisper-voice--find-phrase (words text mark first)
+(defun whisper-voice--best-candidate (words mark first)
   "Find the phrase in WORDS that MARK is for, at index FIRST or later.
-WORDS are those in TEXT.  MARK is a cons of the times where it starts and ends,
-or nil instead of the latter.  Return a list of the indexes in WORDS where the
-phrase, and any text belonging to it, starts and ends and what to do, or nil if
-there is none."
-  (let* ((phrases (whisper-voice--phrases))
-         (between (whisper-voice--between words mark first))
-         best best-score)
-    (pcase-dolist (`(,start . ,end) (whisper-voice--candidates words phrases mark first))
+MARK is a cons of the times where it starts and ends, or nil instead of the
+latter.  Return a list of the indexes in WORDS where the phrase starts and ends,
+the phrase with what it does, and if that is exactly what was heard.  Return nil
+if there is none."
+  (let ((phrases (whisper-voice--phrases))
+        (between (whisper-voice--between words mark first))
+        best best-score)
+    (pcase-dolist (`(,start . ,end) (whisper-voice--candidates words phrases mark first) best)
       (let* ((heard (mapconcat #'whisper-voice--word-text (seq-subseq words start end) " "))
              (exact (assoc heard phrases))
              ;; Only ask when it is clear what was meant as a phrase
@@ -872,17 +872,23 @@ there is none."
                        (cl-loop for a in score for b in best-score
                                 unless (= a b) return (< a b))))
           (setq best-score score
-                best (list start end phrase exact)))))
-    (pcase best
-      (`(,start ,end ,phrase ,exact)
-       (let* ((last (if (whisper-voice--takes-text-p phrase)
-                        (whisper-voice--text-end words text mark end)
-                      end))
-              (from (whisper-voice--word-start (aref words start)))
-              (after (whisper-voice--after-word text (aref words (1- end))))
-              (to (whisper-voice--after-word text (aref words (1- last)))))
-         (list start last (whisper-voice--resolve phrase (substring text after to)
-                                                  (substring text from to) (not exact))))))))
+                best (list start end phrase (and exact t))))))))
+
+(defun whisper-voice--find-phrase (words text mark first)
+  "Find the phrase in WORDS that MARK is for, and any text belonging to it.
+WORDS are those in TEXT, and MARK and FIRST are as for
+`whisper-voice--best-candidate'.  Return a list of the indexes in WORDS where
+all of it starts and ends and what to do, or nil if there is none."
+  (pcase (whisper-voice--best-candidate words mark first)
+    (`(,start ,end ,phrase ,exact)
+     (let* ((last (if (whisper-voice--takes-text-p phrase)
+                      (whisper-voice--text-end words text mark end)
+                    end))
+            (from (whisper-voice--word-start (aref words start)))
+            (after (whisper-voice--after-word text (aref words (1- end))))
+            (to (whisper-voice--after-word text (aref words (1- last)))))
+       (list start last (whisper-voice--resolve phrase (substring text after to)
+                                                (substring text from to) (not exact)))))))
 
 (defvar whisper-voice--text-mark nil
   "The last mark that is for a phrase followed by text, if that is known.")

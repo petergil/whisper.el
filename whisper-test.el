@@ -1301,6 +1301,68 @@ Return a list of the resulting text and the requests, first first."
       (dolist (request (cdr requests))
         (should-not (string-search "verbose_json" request))))))
 
+(ert-deftest whisper-test-live-request ()
+  ;; Each is whether to translate, seconds of audio and if there are marks, and
+  ;; then whether the response can be split, and if that is after any sentence
+  (pcase-dolist (`(,translate ,seconds ,marks ,audio-p ,long)
+                 '((nil 2 nil nil nil) (nil 4 nil t t) (nil 2 t t nil) (t 4 t nil nil)))
+    (whisper-test--with-env
+      (let* ((whisper-translate translate)
+             (whisper-live-preview-split 3)
+             (audio (make-string (* seconds whisper--bytes-per-second) 0))
+             (live (make-whisper--live :file whisper--temp-file))
+             (whisper--session (make-whisper--session :marks (and marks '((1)))))
+             (process (make-pipe-process :name "whisper-test" :noquery t))
+             sentinel ended)
+        (delete-process process)
+        (cl-letf (((symbol-function 'whisper--start-curl)
+                   (lambda (&rest args)
+                     (setq sentinel (plist-get (cddr args) :sentinel))
+                     (kill-buffer (plist-get (cddr args) :buffer))
+                     process))
+                  ((symbol-function 'whisper--live-request-ended)
+                   (lambda (&rest args) (setq ended args))))
+          (whisper--live-request live audio 7)
+          (funcall sentinel process "finished\n"))
+        (should (equal ended (list process live 7 (and audio-p audio) long)))))))
+
+(ert-deftest whisper-test-live-request-ended ()
+  (pcase-dolist (`(,current ,recording ,received ,scheduled)
+                 '((t t t t) (nil t nil nil) (t nil nil nil)))
+    (whisper-test--with-env
+      (let* ((live (make-whisper--live))
+             (whisper--live (if current live (make-whisper--live)))
+             (process (make-pipe-process :name "whisper-test" :noquery t
+                                         :buffer (generate-new-buffer " *whisper-test*")))
+             (buffer (process-buffer process))
+             was-received was-scheduled)
+        (cl-letf (((symbol-function 'whisper-recording-p) (lambda () recording))
+                  ((symbol-function 'whisper--call-with-session-settings) #'funcall)
+                  ((symbol-function 'whisper--live-received)
+                   (lambda (&rest _) (setq was-received t) (error "Oops")))
+                  ((symbol-function 'whisper--live-schedule)
+                   (lambda (&rest _) (setq was-scheduled t))))
+          ;; It goes on after errors
+          (ignore-errors (whisper--live-request-ended process live (float-time) nil nil)))
+        (should-not (buffer-live-p buffer))
+        (should (equal (list was-received was-scheduled) (list received scheduled)))))))
+
+(ert-deftest whisper-test-live-received-no-segments ()
+  (whisper-test--with-env
+    (let (calls shown)
+      (setq whisper--session
+            (make-whisper--session
+             :marks-function (lambda (_text segments _offset split)
+                               (push (list segments split) calls)
+                               nil)))
+      (cl-letf (((symbol-function 'whisper--live-show) (lambda (_live text) (setq shown text))))
+        (dolist (response '("{\"text\":\"One.\"}" "{\"text\":\"One.\",\"segments\":null}"))
+          (setq calls nil shown nil)
+          (let ((whisper-paragraph-pause 2))
+            (whisper--live-received (make-whisper--live) (json-parse-string response) nil nil))
+          (should (equal calls '(([] preview))))
+          (should (equal shown "One.")))))))
+
 (ert-deftest whisper-test-live-preview-old-recording ()
   "The previous recording, in the same file, is not shown."
   :tags '(:slow)

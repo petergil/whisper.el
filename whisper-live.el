@@ -324,87 +324,73 @@ Otherwise keep it in LIVE until the end."
     (let* ((started (float-time))
            ;; The file has the previous recording until FFmpeg opens it
            (audio (unless (equal (whisper--modification-time) (whisper--live-old-time live))
-                    (whisper--read-audio whisper--temp-file (whisper--live-offset live))))
-           (seconds (/ (length audio) (float whisper--bytes-per-second))))
+                    (whisper--read-audio whisper--temp-file (whisper--live-offset live)))))
       (cond
-       ((< seconds 1)
+       ((< (whisper--audio-seconds audio) 1)
         (whisper--live-schedule live 0.2))
        ((whisper--silent-p live audio)
         (whisper--live-show live (whisper--live-text live))
         (whisper--live-schedule live 0.2))
        (t
-        (let* ((can-split (and whisper-live-preview-split
-                               (not whisper-translate)
-                               (not (whisper--live-no-split live))))
-               (long (and can-split (>= seconds whisper-live-preview-split)))
-               (split (or long
-                          (and can-split (whisper--session-marks whisper--session)))))
-          (whisper--write-audio audio (whisper--live-file live))
-          (pcase-let ((`(,url ,headers ,params)
-                       (whisper--request (whisper--live-file live)
-                                         (or split (and (whisper--timestamps-p)
-                                                        (not (whisper--live-no-split live)))))))
-            (setf (whisper--live-process live)
-                  (whisper--start-curl
-                   `("-s" "-m" "60" ,url ,@(mapcan (lambda (p) (list "-F" p)) params))
-                   headers
-                   :name "whisper-live"
-                   :buffer (generate-new-buffer " *whisper-live*")
-                   :noquery t
-                   :sentinel
-                   (lambda (process _event)
-                     (unless (process-live-p process)
-                       (let ((response (with-current-buffer (process-buffer process)
-                                         (goto-char (point-min))
-                                         (ignore-errors (json-parse-buffer)))))
-                         (kill-buffer (process-buffer process))
-                         (when (and (eq live whisper--live) (whisper-recording-p))
-                           (unwind-protect
-                               (whisper--call-with-session-settings
-                                (lambda ()
-                                  (whisper--live-received live response (and split audio) long)))
-                             (whisper--live-schedule
-                              live (- whisper-live-preview-interval
-                                      (- (float-time) started)))))))))))))))))
+        (whisper--live-request live audio started))))))
+
+(defun whisper--live-request (live audio started)
+  "Send AUDIO to the server, for the preview of LIVE.
+STARTED is the time when this update did."
+  (let* ((can-split (and whisper-live-preview-split
+                         (not whisper-translate)
+                         (not (whisper--live-no-split live))))
+         (long (and can-split (>= (whisper--audio-seconds audio) whisper-live-preview-split)))
+         (split (or long
+                    (and can-split (whisper--session-marks whisper--session)))))
+    (whisper--write-audio audio (whisper--live-file live))
+    (pcase-let ((`(,url ,headers ,params)
+                 (whisper--request (whisper--live-file live)
+                                   (or split (and (whisper--timestamps-p)
+                                                  (not (whisper--live-no-split live)))))))
+      (setf (whisper--live-process live)
+            (whisper--start-curl
+             `("-s" "-m" "60" ,url ,@(mapcan (lambda (p) (list "-F" p)) params))
+             headers
+             :name "whisper-live"
+             :buffer (generate-new-buffer " *whisper-live*")
+             :noquery t
+             :sentinel
+             (lambda (process _event)
+               (unless (process-live-p process)
+                 (whisper--live-request-ended process live started (and split audio) long))))))))
+
+(defun whisper--live-request-ended (process live started audio long)
+  "Show the response from PROCESS, and schedule the next update of LIVE.
+STARTED is as for `whisper--live-request', and AUDIO and LONG are as for
+`whisper--live-received'."
+  (let ((response (with-current-buffer (process-buffer process)
+                    (goto-char (point-min))
+                    (ignore-errors (json-parse-buffer)))))
+    (kill-buffer (process-buffer process))
+    (when (and (eq live whisper--live) (whisper-recording-p))
+      (unwind-protect
+          (whisper--call-with-session-settings
+           (lambda () (whisper--live-received live response audio long)))
+        (whisper--live-schedule
+         live (- whisper-live-preview-interval (- (float-time) started)))))))
 
 (defun whisper--live-received (live response audio long)
   "Show the text in RESPONSE from the server as the preview of LIVE.
-If AUDIO, which it is for, is non-nil, split it where the function for marks
-says so, or if LONG is non-nil after any sentence."
+If AUDIO, which it is for, is non-nil, it can be split.  LONG is as for
+`whisper--live-find-split'."
   (let* ((text (and (hash-table-p response) (gethash "text" response)))
-         (segments (and (stringp text) (gethash "segments" response)))
-         (split (and audio long (vectorp segments)
-                     (whisper--find-split text segments
-                                          (/ (length audio)
-                                             (float whisper--bytes-per-second)))))
-         (incremental (whisper--incremental)))
-    (when (vectorp segments)
-      ;; Before the marks are used up
-      (whisper--find-paragraphs text segments (whisper--live-seconds live)))
-    (when (and split (functionp incremental)
-               (not (funcall incremental (substring text 0 (car split)))))
-      (setq split nil))
-    (when-let* ((function (and (stringp text) (whisper--session-marks-function whisper--session)))
-                (segments (if (vectorp segments) segments []))
-                (offset (whisper--live-seconds live)))
-      (unless (and split (funcall function text segments offset split))
-        (setq split nil)
-        (let ((now (funcall function text segments offset 'preview)))
-          (when (and now audio
-                     (<= (cdr now) (/ (length audio) (float whisper--bytes-per-second)))
-                     (funcall function text segments offset now))
-            (setq split now)
-            (setf (whisper--live-loudness live)
-                  (whisper--speech-loudness audio (cdr split)))))))
+         (segments (and (stringp text) (gethash "segments" response))))
     ;; Errors are otherwise ignored, as the recording is not affected
     (if (not (stringp text))
         (when (and audio (hash-table-p response))
           (setf (whisper--live-no-split live) t))
-      (when split
-        (when whisper-segment-timestamps
-          (whisper--add-timestamps text segments (whisper--live-seconds live) (cdr split)))
-        (cl-incf (whisper--live-offset live) (whisper--quietest audio (cdr split)))
-        (whisper--live-finished live (substring text 0 (car split)))
+      (unless (vectorp segments)
+        (setq segments []))
+      ;; Before the marks are used up
+      (whisper--find-paragraphs text segments (whisper--live-seconds live))
+      (when-let* ((split (whisper--live-find-split live text segments audio long)))
+        (whisper--live-split live text segments audio split)
         (setq text (substring text (car split))))
       (let ((shown (whisper--join (whisper--live-text live) text)))
         (whisper--live-show
@@ -412,6 +398,43 @@ says so, or if LONG is non-nil after any sentence."
                            (string-match-p "\\`[[:space:]]" (whisper--separate (string-trim shown)))
                            " ")
                       shown))))))
+
+(defun whisper--live-find-split (live text segments audio long)
+  "Return where to split TEXT, which is what has been said so far in LIVE.
+This is a cons of the position in TEXT and the time in AUDIO, or nil.  It is
+after a sentence if LONG is non-nil, or else where the function for marks says.
+That function is called in any case, for it to add to TEXT what the preview is
+to show.  SEGMENTS are from the server's response."
+  (let* ((seconds (whisper--audio-seconds audio))
+         (offset (whisper--live-seconds live))
+         (marks-function (whisper--session-marks-function whisper--session))
+         (incremental (whisper--incremental))
+         (split (and audio long (whisper--find-split text segments seconds))))
+    (when (and split (functionp incremental)
+               (not (funcall incremental (substring text 0 (car split)))))
+      (setq split nil))
+    (if (or (not marks-function)
+            (and split (funcall marks-function text segments offset split)))
+        split
+      (let ((now (funcall marks-function text segments offset 'preview)))
+        (when (and now audio
+                   (<= (cdr now) seconds)
+                   (funcall marks-function text segments offset now))
+          (setf (whisper--live-loudness live)
+                (whisper--speech-loudness audio (cdr now)))
+          now)))))
+
+(defun whisper--live-split (live text segments audio split)
+  "Insert TEXT until SPLIT, and let LIVE go on after that in AUDIO.
+SEGMENTS are from the server's response."
+  (when whisper-segment-timestamps
+    (whisper--add-timestamps text segments (whisper--live-seconds live) (cdr split)))
+  (cl-incf (whisper--live-offset live) (whisper--quietest audio (cdr split)))
+  (whisper--live-finished live (substring text 0 (car split))))
+
+(defun whisper--audio-seconds (audio)
+  "Return the length of AUDIO in seconds."
+  (/ (length audio) (float whisper--bytes-per-second)))
 
 (defun whisper--live-seconds (live)
   "Return the time of the last split in LIVE."
