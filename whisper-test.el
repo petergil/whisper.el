@@ -16,6 +16,7 @@
 (require 'ert)
 (require 'whisper)
 (require 'whisper-voice)
+(require 'whisper-voice-mark)
 (require 'whisper-transcribe)
 
 ;;;; Helpers
