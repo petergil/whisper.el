@@ -817,22 +817,17 @@ OLD-TIME is `whisper--modification-time' from before it was started."
   "Add the times in SEGMENTS, from a server's response, to TEXT as properties.
 OFFSET is added to them, after limiting them to LAST if that is non-nil.
 Segments that are not found in TEXT are ignored."
-  (let ((position 0)
-        (case-fold-search nil))
-    (seq-doseq (segment segments)
-      (let ((part (string-trim (gethash "text" segment ""))))
-        (when (and (not (string-empty-p part))
-                   (string-match (regexp-quote part) text position))
-          (setq position (match-end 0))
-          (add-text-properties (match-beginning 0) position
-                               (cl-loop for (property key) in '((whisper-start "start")
-                                                                (whisper-end "end"))
-                                        for time = (gethash key segment)
-                                        when (numberp time)
-                                        append (list property
-                                                     (+ offset (if last (min last time) time))))
-                               text))))
-    text))
+  (pcase-dolist (`(,segment ,start ,end) (whisper--locate-units text segments))
+    (when start
+      (add-text-properties start end
+                           (cl-loop for (property key) in '((whisper-start "start")
+                                                            (whisper-end "end"))
+                                    for time = (gethash key segment)
+                                    when (numberp time)
+                                    append (list property
+                                                 (+ offset (if last (min last time) time))))
+                           text)))
+  text)
 
 (defconst whisper--unfinished-regexp
   (rx word-start (or "and" "or" "but" "then" "because" "och" "eller" "men" "sedan" "att")
@@ -846,9 +841,7 @@ SEGMENTS, from a server's response, which start at OFFSET."
   (when (and whisper-paragraph-pause
              (not (and whisper--session
                        (buffer-live-p (whisper--session-buffer whisper--session))
-                       (memq (buffer-local-value 'major-mode
-                                                 (whisper--session-buffer whisper--session))
-                             '(ghostel-mode vterm-mode eat-mode exwm-mode)))))
+                       (whisper--terminal-p (whisper--session-buffer whisper--session)))))
     (let ((marks (and whisper--session
                       (flatten-tree (whisper--session-marks whisper--session))))
           (case-fold-search t))
@@ -897,17 +890,15 @@ Signal an error with the server's message if there is no transcribed text."
                 ((= (buffer-size) 0) "empty response")
                 (t (truncate-string-to-width (string-trim (buffer-string)) 500 nil nil t))))))
     (erase-buffer)
-    (let ((segments (gethash "segments" response)))
+    (let ((segments (gethash "segments" response))
+          (offset (if whisper--live (whisper--live-seconds whisper--live) 0)))
       (when (vectorp segments)
-        (whisper--find-paragraphs
-         text segments (if whisper--live (whisper--live-seconds whisper--live) 0)))
+        (whisper--find-paragraphs text segments offset))
       (when-let* ((function (and whisper--session
                                  (whisper--session-marks-function whisper--session))))
-        (funcall function text (and (vectorp segments) segments)
-                 (if whisper--live (whisper--live-seconds whisper--live) 0)))
+        (funcall function text (and (vectorp segments) segments) offset))
       (insert (if (vectorp segments)
-                  (whisper--add-timestamps
-                   text segments (if whisper--live (whisper--live-seconds whisper--live) 0))
+                  (whisper--add-timestamps text segments offset)
                 text)))))
 
 (defun whisper--pre-process-text-output ()
@@ -920,6 +911,12 @@ Signal an error with the server's message if there is no transcribed text."
   (skip-chars-backward " \n")
   (when (> (point-max) (point))
     (delete-region (point) (point-max))))
+
+(defun whisper--terminal-p (&optional buffer)
+  "Return non-nil if `whisper--insert-text' sends text to a program in BUFFER.
+This is the current buffer by default."
+  (memq (buffer-local-value 'major-mode (or buffer (current-buffer)))
+        '(ghostel-mode vterm-mode eat-mode exwm-mode)))
 
 (defun whisper--insert-text (text)
   "Insert transcribed TEXT in current buffer according to context."

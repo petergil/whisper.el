@@ -633,6 +633,31 @@ sleep 0.2; echo hello"))))
           (should (equal (get-text-property 7 'whisper-start text) 1.5))
           (should (equal (get-text-property 7 'whisper-end text) 3.0)))))))
 
+(ert-deftest whisper-test-locate-units ()
+  (cl-flet ((locate (text &rest parts)
+              (mapcar #'cdr
+                      (whisper--locate-units
+                       text (mapcar (lambda (part)
+                                      (let ((unit (make-hash-table :test 'equal)))
+                                        (puthash "text" part unit)
+                                        unit))
+                                    parts)))))
+    (should (equal (locate " One. Two." " One." " " " Two.") '((1 5) (nil nil) (6 10))))
+    (should (equal (locate "one One" "One") '((4 7))))
+    ;; The same word much later is another one
+    (should (equal (locate "A. This is a long sentence. Yes. B." "A." "Yes." "This is" "B.")
+                   '((0 2) (nil nil) (3 10) (nil nil))))
+    ;; But what comes after a long segment that is not found still is
+    (should (equal (locate "A. This is a long sentence. Yes. B." "A." "This was a long sentence."
+                           "Yes." "B.")
+                   '((0 2) (nil nil) (28 32) (33 35))))))
+
+(ert-deftest whisper-test-sentence-ends-incomplete ()
+  ;; There is more text than the server gave times for
+  (should (equal (whisper--sentence-ends
+                  "One. Two. Three." (whisper-test--segments '((" One." 0 1) (" Two." 2 3))))
+                 '((4 1 2)))))
+
 (defun whisper-test--paragraphs (text &rest times)
   "Return TEXT with paragraphs, for segments of one word each with TIMES."
   (let ((text (copy-sequence text)))

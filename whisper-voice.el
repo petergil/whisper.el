@@ -256,10 +256,6 @@ HEARD is all that was heard.  Only what it does can be different."
   (cond ((whisper-voice--unsure-p action) (whisper-voice--unsure-heard action))
         ((whisper-voice--call-p action) (whisper-voice--call-heard action))))
 
-(defun whisper-voice--terminal-p ()
-  "Return non-nil if the text in the current buffer is not its own."
-  (memq major-mode '(ghostel-mode vterm-mode eat-mode exwm-mode)))
-
 (defun whisper-voice--name (command)
   "Return the name of COMMAND for messages."
   (cond ((whisper-voice--call-p command)
@@ -329,7 +325,7 @@ Otherwise insert what was heard, as it is what was said."
     (if (ignore-error quit (whisper-voice--ask-p heard phrase))
         (let ((action (cdr phrase)))
           (when (and (stringp action) (string-prefix-p "\n" action)
-                     (not (whisper-voice--terminal-p)))
+                     (not (whisper--terminal-p)))
             (delete-horizontal-space t))
           (whisper-voice--act action))
       (whisper--insert-text (concat heard " "))
@@ -661,7 +657,7 @@ If recording goes on, what is said next goes where point is now."
         (with-current-buffer buffer
           (set-marker end (point))
           ;; For no space to be added after what ends with one, or a new line
-          (when (and (not (whisper-voice--terminal-p))
+          (when (and (not (whisper--terminal-p))
                      (memq (char-before) '(?\s ?\n)))
             (setf (whisper--session-inserted whisper--session) (string (char-before))))
           (when whisper--live
@@ -780,22 +776,15 @@ Also if it ends with a phrase where the text after it is still to come."
 (defun whisper-voice--words (text segments offset)
   "Return a vector of the words in TEXT, with times from SEGMENTS plus OFFSET.
 If there are only times for whole segments, those of words are estimated."
-  (let ((case-fold-search nil)
+  (let ((units (cl-loop for (unit start end) in (whisper--locate-units
+                                                 text (whisper--timed-units segments))
+                        for from = (gethash "start" unit)
+                        for to = (gethash "end" unit)
+                        when (and start (numberp from) (numberp to))
+                        collect (list start end (+ offset from) (+ offset to))))
         (position 0)
         (time offset)
-        units words)
-    (seq-doseq (unit (whisper--timed-units segments))
-      (let* ((part (string-trim (or (gethash "word" unit) (gethash "text" unit) "")))
-             (from (gethash "start" unit))
-             (to (gethash "end" unit))
-             (start (and (not (string-empty-p part)) (numberp from) (numberp to)
-                         (string-match (regexp-quote part) text position))))
-        ;; Not much later, which would be another place with the same word
-        (when (and start (< (- start position) 20))
-          (setq position (+ start (length part)))
-          (push (list start position (+ offset from) (+ offset to)) units))))
-    (setq units (nreverse units)
-          position 0)
+        words)
     (cl-flet ((at (unit position)
                 (pcase-let ((`(,start ,end ,from ,to) unit))
                   (+ from (* (- to from) (/ (float (- position start)) (- end start)))))))

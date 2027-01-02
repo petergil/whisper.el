@@ -200,34 +200,47 @@ Times from the server are not exact, and could be in the middle of a word."
                       (append words nil)
                     (list segment))))
 
+(defun whisper--locate-units (text units)
+  "Find UNITS, words or segments from a server's response, in TEXT.
+Return a list with (UNIT START END) for each, where the last two are positions
+in TEXT, or nil if it is not there."
+  (let ((case-fold-search nil)
+        (position 0)
+        (skipped 0))
+    (mapcar (lambda (unit)
+              (let* ((part (string-trim (or (gethash "word" unit) (gethash "text" unit) "")))
+                     (start (and (not (string-empty-p part))
+                                 (string-match (regexp-quote part) text position))))
+                ;; Not much later than after those that were not found, as that
+                ;; would be another place with the same word
+                (if (and start (< (- start position skipped) 20))
+                    (progn
+                      (setq position (+ start (length part))
+                            skipped 0)
+                      (list unit start position))
+                  (cl-incf skipped (1+ (length part)))
+                  (list unit nil nil))))
+            units)))
+
 (defun whisper--sentence-ends (text segments)
   "Return where there are sentences with another after them in TEXT.
 SEGMENTS are from the server's response.  The value is a list of the position
 after each sentence, the time when it ended and the time when the next started."
-  (let ((case-fold-search nil)
-        (position 0)
-        found)
+  (let ((case-fold-search nil))
     (cl-loop
-     for (unit next) on (whisper--timed-units segments)
-     for part = (string-trim (or (gethash "word" unit) (gethash "text" unit) ""))
-     for start = (and (not (string-empty-p part))
-                      (string-match (regexp-quote part) text position))
-     ;; Not much later, which would be another place with the same word
-     do (when (and start (< (- start position) 20))
-          (setq position (+ start (length part)))
-          (when (and next
-                     (string-match-p "[.!?…。！？][]\"'”’»)]*\\'" (substring text 0 position))
-                     (string-match "[[:space:]]*\\([^[:space:]]\\)" text position)
-                     (= (match-beginning 0) position)
-                     (or (> (match-beginning 1) position)
-                         (string-match-p "[。！？]\\'" (substring text 0 position))))
-            (let ((char (aref text (match-beginning 1)))
-                  (end (gethash "end" unit))
-                  (next-start (gethash "start" next)))
-              ;; Lower case is after an abbreviation
-              (when (and (= char (upcase char)) (numberp end) (numberp next-start))
-                (push (list position end next-start) found))))))
-    (nreverse found)))
+     for ((unit _ position) (next)) on (whisper--locate-units
+                                        text (whisper--timed-units segments))
+     when (and position next
+               (string-match-p "[.!?…。！？][]\"'”’»)]*\\'" (substring text 0 position))
+               (string-match "[[:space:]]*\\([^[:space:]]\\)" text position)
+               (or (> (match-beginning 1) position)
+                   (string-match-p "[。！？]\\'" (substring text 0 position)))
+               ;; Lower case is after an abbreviation
+               (let ((char (aref text (match-beginning 1))))
+                 (= char (upcase char)))
+               (numberp (gethash "end" unit))
+               (numberp (gethash "start" next)))
+     collect (list position (gethash "end" unit) (gethash "start" next)))))
 
 (defun whisper--find-split (text segments seconds)
   "Find the last sentence in TEXT that has certainly ended.
