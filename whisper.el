@@ -236,7 +236,9 @@ With `whisper-live-preview', a symbol with a non-nil property
 `whisper-incremental' is also called with parts of the text during recording.
 The property is a function that is called with such a part, and returns nil if
 the text must not be split after it.  The text then belongs at
-`whisper--session-end-marker' of `whisper--session' instead of at point."
+`whisper--session-end-marker' of `whisper--session' instead of at point.
+The property `whisper-preview' can be a function that is called with the text of
+a preview, and returns what to show."
   :type '(choice (const :tag "Insert the text" nil) function)
   :group 'whisper)
 
@@ -363,7 +365,9 @@ This hook will be run in the original buffer the text was just inserted."
   (marks-function nil :documentation "Function to add properties for MARKS to text.
 It is called with the text, its segments from the server or nil, and the time
 where it starts.  If the text is to be split, it is also called with a cons of
-the position and time of that, and returns nil if it must not be split there."))
+the position and time of that, and returns nil if it must not be split there.
+For a preview it is called with `preview', and returns such a cons if the text
+should be split at once."))
 
 (defvar whisper--session nil
   "The `whisper--session' of the current recording, or nil if there is none.")
@@ -726,8 +730,14 @@ OLD-TIME is `whisper--modification-time' from before it was started."
      (t
       (set-file-modes whisper--temp-file #o600 'nofollow)
       (whisper--save-recording whisper--session)
-      (let ((whisper--temp-file file))
-        (whisper--transcribe-audio))))))
+      (if file
+          (let ((whisper--temp-file file))
+            (whisper--transcribe-audio))
+        ;; All that was said is already transcribed
+        (get-buffer-create whisper--stdout-buffer-name)
+        (unwind-protect
+            (whisper--handle-transcription-output #'ignore)
+          (whisper--cleanup-transcription)))))))
 
 (defun whisper--record-audio ()
   "Start audio recording process in the background."

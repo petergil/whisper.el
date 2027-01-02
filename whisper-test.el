@@ -1025,6 +1025,24 @@ Return a list of the resulting text and the requests, first first."
       (should (equal (substring-no-properties (overlay-get (whisper--live-overlay live) 'after-string))
                      (concat "…a" (make-string 599 ?b)))))))
 
+(ert-deftest whisper-test-live-silence ()
+  (let ((live (make-whisper--live)))
+    (cl-flet ((silent (&rest parts)
+                (and (whisper--silent-p live (apply #'whisper-test--audio parts)) t)))
+      ;; Only when asked to
+      (should-not (silent '(2 0)))
+      (setf (whisper--live-loudness live)
+            ;; Speech is the loud parts, of what was last said
+            (whisper--speech-loudness
+             (whisper-test--audio '(2 120) '(4 5) '(1 100) '(3 120)) 7))
+      (should (= (whisper--live-loudness live) 100))
+      (should (silent))
+      (should (silent '(2 9)))
+      ;; A key
+      (should (silent '(1 0) '(0.06 100) '(1 0)))
+      (should-not (silent '(1 0) '(0.2 30) '(1 0)))
+      (should-not (silent '(2 20))))))
+
 (ert-deftest whisper-test-live-scroll ()
   (save-window-excursion
     (with-temp-buffer
@@ -1048,8 +1066,12 @@ Return a list of the resulting text and the requests, first first."
             (setq row at
                   scrolled nil)
             (set-window-point nil point)
-            (whisper--live-scroll live length)
-            (should (equal (list point length at scrolled) (list point length at expected)))))))))
+            (whisper--live-scroll live (make-string length ?a))
+            (should (equal (list point length at scrolled) (list point length at expected))))
+          (setq row (- height 3))
+          (set-window-point nil 1)
+          (whisper--live-scroll live "a\n\nb")
+          (should (equal scrolled (- height 5))))))))
 
 (ert-deftest whisper-test-live-preview-split ()
   :tags '(:slow)
@@ -1355,7 +1377,7 @@ Return a list of the resulting text and the requests, first first."
                    '(("One. Computer, do it." " Two." "[One. ]" ("[One. "))
                      ("One. Computer, new line." " Two." "[One.\n]" nil)
                      ;; Not split between the trigger and the phrase
-                     ("One. Computer." "One. Computer. Do it. Two." "[]" nil)))
+                     ("One. Computer." "One. [whisper-test--command] Two." "[]" nil)))
       (let* ((whisper-server-mode 'openai)
              (whisper-live-preview-split 5)
              (whisper-return-cursor 'end)
@@ -1377,7 +1399,7 @@ Return a list of the resulting text and the requests, first first."
                                                  (string-trim preview))
                                           (equal (list (buffer-string) whisper-test--ran)
                                                  (list during runs))))
-                                (< (float-time) deadline))
+                                (or (< (float-time) deadline) (error "Timed out")))
                       (accept-process-output nil 0.02)))
                   (sit-for 0.05)
                   (should (equal (list (buffer-string) whisper-test--ran) (list during runs))))))
@@ -1501,6 +1523,12 @@ SEGMENTS are as for `whisper-test--segments', and SPLIT is where to split."
         (should (equal (try '((11.5 . 13.2)) '(11 . 3.5)) '(t nil)))
         (should (equal (try '((11.2)) '(4 . 1.5)) '(t ((11.2)))))
         (should (equal (try '((11.5)) '(7 . 2.5)) '(nil ((11.5)))))
+        ;; Shown in the preview, although it is for later
+        (let ((text (copy-sequence text)))
+          (setq whisper--session (make-whisper--session :marks (list (list 11.2))))
+          (whisper-voice--find-marked text (apply #'whisper-test--segments segments) 10 '(4 . 1.5))
+          (should (equal (whisper-voice--preview-marks (substring text 4))
+                         " [whisper-test--command] Two. Three.")))
         ;; No phrase, but there could still be one
         (should (equal (try '((13.5)) '(11 . 3.7)) '(t ((13.5)))))
         (should (equal (try '((15.5)) '(16 . 5.5)) '(t ((15.5)))))
@@ -1597,6 +1625,144 @@ SEGMENTS are as for `whisper-test--segments', and SPLIT is where to split."
                         (should (equal (buffer-string) "[NOW]"))
                         (should-not (whisper--session-marks whisper--session)))))
                 "[NOW Two.]"))))))
+
+(ert-deftest whisper-test-voice-find-live ()
+  (whisper-test--with-voice ""
+    (let ((whisper-voice-live-commands '(whisper-test--command))
+          (segments (whisper-test--segments
+                     '(("One." 0 1)) '((" Do" 2 2.5) (" it." 2.5 3)) '((" New" 4 4.5) (" line." 4.5 5))
+                     '((" Two." 6 7)))))
+      (cl-flet ((try (marks)
+                  (setq whisper--session (make-whisper--session :marks (reverse marks)))
+                  (let* ((text (copy-sequence "One. Do it. New line. Two."))
+                         (now (whisper-voice--find-marked text segments 10 'preview)))
+                    (should (equal (whisper--session-marks whisper--session) (reverse marks)))
+                    (list now (whisper-voice--preview text)))))
+        (should (equal (try '((11.5 . 13.5)))
+                       '((11 . 3.5) "One. [whisper-test--command] New line. Two.")))
+        (should (equal (try '((11.5 . 13.5) (13.6)))
+                       '((11 . 3.5) "One. [whisper-test--command]\nTwo.")))
+        ;; Not when only the start is marked, or something else is said
+        (should (equal (try '((11.5))) '(nil "One. [whisper-test--command] New line. Two.")))
+        (should-not (car (try '((11.5 . 14.4)))))
+        (let ((whisper-voice-confirm-commands whisper-voice-live-commands))
+          (should-not (car (try '((11.5 . 13.5))))))
+        (let ((whisper-voice-live-commands nil))
+          (should-not (car (try '((11.5 . 13.5))))))
+        (should (equal (try '((13.6 . 15.5))) '(nil "One. Do it.\nTwo.")))))
+    (should (equal (whisper-voice--preview "One. Computer, new line.") "One.\n"))
+    (should (equal (whisper-voice--preview-marks "Computer, new line.") "Computer, new line."))
+    (should (equal (whisper-voice--preview
+                    (concat "One. " (propertize "Du it." 'whisper-voice-mark
+                                                (list (make-whisper-voice--unsure :heard "Du it.")))
+                            " Two."))
+                   "One. Du it. Two."))))
+
+(ert-deftest whisper-test-voice-live-preview-lines ()
+  (whisper-test--with-voice ""
+    (pcase-dolist (`(,function ,expected)
+                   '((whisper-voice-dictated "One\nTwo") (insert "One. Computer, new line. Two")
+                     (whisper-voice--dictated-marks "One. Computer,\nTwo")))
+      (setq whisper--session (make-whisper--session :text-function function))
+      (let ((live (make-whisper--live :overlay (make-overlay 1 1)))
+            (mark (propertize "new line." 'whisper-voice-mark '("\n"))))
+        (whisper--live-show live (concat "One. Computer, " mark " Two"))
+        (should (equal (string-replace "One." "One"
+                                       (substring-no-properties
+                                        (overlay-get (whisper--live-overlay live) 'after-string)))
+                       (string-replace "One." "One" expected)))))))
+
+(ert-deftest whisper-test-voice-live-too-early ()
+  ;; The end was marked after the audio was read, so it is not in it
+  (whisper-test--with-voice ""
+    (let ((whisper-voice-live-commands '(whisper-test--command))
+          (response (json-parse-string
+                     "{\"text\":\"Do it.\",\"segments\":[{\"text\":\"Do it.\",\"start\":1,\"end\":2}]}")))
+      (pcase-dolist (`(,end ,offset) '((2.9 92800) (3.5 0)))
+        (setq whisper--session (make-whisper--session
+                                :marks (list (cons 0.5 end))
+                                :marks-function #'whisper-voice--find-marked
+                                :text-function #'whisper-voice--dictated-marks))
+        (set-marker (whisper--session-end-marker whisper--session) (point))
+        (let ((live (make-whisper--live :overlay (make-overlay 1 1))))
+          (whisper--live-received live response (whisper-test--audio '(2.5 100) '(0.5 0)) nil)
+          (should (< (abs (- (whisper--live-offset live) offset)) 10000))
+          (should (eq (null (whisper--session-marks whisper--session)) (> offset 0))))))))
+
+(ert-deftest whisper-test-voice-command-first ()
+  (pcase-dolist (`(,before ,text ,expected)
+                 '(("One." "Computer, do it. Two." "One. Two.")
+                   ("One. " "Computer, do it. Two." "One. Two.")
+                   ("One.\n" "Computer, do it. Two." "One.\nTwo.")
+                   ("One." "Computer, do it." "One.")
+                   (nil "Computer, do it. Two." "Two.")))
+    (whisper-test--with-voice ""
+      (insert (or before ""))
+      (setq whisper--session (make-whisper--session :inserted before))
+      (set-marker (whisper--session-end-marker whisper--session) (point))
+      (whisper-voice-dictated text)
+      (sit-for 0.02)
+      (should (equal (buffer-string) expected))
+      (should (= (length whisper-test--ran) 1)))))
+
+;; What it removes is what was just said, but not what was there before
+(ert-deftest whisper-test-voice-undo ()
+  (whisper-test--with-voice ""
+    (buffer-enable-undo)
+    (insert "Before. ")
+    (undo-boundary)
+    (let ((whisper-voice-commands '(("en" ("undo" . undo)))))
+      (setq whisper--session (make-whisper--session :inserted "Before. "))
+      (set-marker (whisper--session-end-marker whisper--session) (point))
+      (whisper-voice-dictated "One. Computer, undo. Two.")
+      (sit-for 0.02)
+      (should (equal (buffer-string) "Before. Two.")))))
+
+(ert-deftest whisper-test-voice-live-command ()
+  :tags '(:slow)
+  ;; The rest of the audio is silent, or not
+  (pcase-dolist (`(,level ,expected ,preview) '((0 "[One. NOW]" nil) (100 "[One. NOWTwo.]" " Two.")))
+    (whisper-test--with-voice ""
+      (let* ((whisper-server-mode 'openai)
+             (whisper-live-preview-split 60)
+             (whisper-return-cursor 'end)
+             (whisper-voice-live-commands '(whisper-test--insert))
+             (finished 0)
+             (whisper-after-insert-hook (list (lambda () (cl-incf finished))))
+             (whisper-voice-commands '(("en" ("do it" . whisper-test--insert))))
+             (start (symbol-function 'whisper--live-start))
+             (result
+              (cl-letf (((symbol-function 'whisper-test--insert)
+                         (lambda () (interactive) (insert "NOW")))
+                        ((symbol-function 'whisper--live-start)
+                         (lambda (time)
+                           (setf (whisper--session-marks whisper--session) (list (cons 2 4))
+                                 (whisper--session-marks-function whisper--session)
+                                 #'whisper-voice--find-marked
+                                 (whisper--session-text-function whisper--session)
+                                 #'whisper-voice--dictated-marks)
+                           (funcall start time))))
+                (whisper-test--live
+                 (whisper-test--audio '(4 100) (list 3 level))
+                 (list (json-serialize
+                        '(:text "One. Do it." :segments [(:text "One." :start 0 :end 1)
+                                                         (:text "Do it." :start 2.5 :end 3.5)]))
+                       "{\"text\":\" Two.\"}")
+                 (lambda ()
+                   (set-window-buffer nil (current-buffer))
+                   (let ((deadline (+ (float-time) 10)))
+                     (while (and (not (equal (buffer-string) "[One. NOW]"))
+                                 (< (float-time) deadline))
+                       (accept-process-output nil 0.02)))
+                   ;; While recording, and only once
+                   (if preview (whisper-test--wait-preview preview) (sleep-for 0.3))
+                   (should (equal (buffer-string) "[One. NOW]"))
+                   (should (equal (or (whisper-test--preview) "") (or preview ""))))))))
+        (should (equal (car result) expected))
+        (should (= finished 1))
+        ;; Silence is not sent
+        (unless preview
+          (should (= (length (cadr result)) 1)))))))
 
 (ert-deftest whisper-test-voice-mark-states ()
   (whisper-test--with-voice ""

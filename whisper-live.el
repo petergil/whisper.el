@@ -40,8 +40,11 @@
 (declare-function whisper--session-buffer "whisper" (session) t)
 (declare-function whisper--session-end-marker "whisper" (session) t)
 (declare-function whisper--session-inserted "whisper" (session) t)
+(declare-function whisper--session-marks "whisper" (session) t)
 (declare-function whisper--session-marks-function "whisper" (session) t)
+(declare-function whisper--session-text-function "whisper" (session) t)
 (declare-function whisper--start-curl "whisper" (arguments headers &rest options))
+(declare-function whisper--timestamps-p "whisper" ())
 (declare-function whisper-recording-p "whisper" ())
 (defvar whisper--ffmpeg-input-file)
 (defvar whisper--session)
@@ -94,7 +97,8 @@ the server does not say when words or segments were said."
   (file nil :documentation "File for the part of the audio to transcribe.")
   (offset 0 :documentation "Bytes of audio that TEXT is for.")
   (text "" :documentation "Final text that is not inserted until the end.")
-  (no-split nil :documentation "Non-nil if the server refused to give times."))
+  (no-split nil :documentation "Non-nil if the server refused to give times.")
+  (loudness nil :documentation "How loud speech is, if there may be none left."))
 
 (defvar whisper--live nil
   "The `whisper--live' of the current recording, until it is transcribed.")
@@ -139,6 +143,35 @@ FILE may still be being written.  Return nil if it is not in the format that
                               "data" (bytes 4 (length audio)) audio)
                       nil file nil 'silent)))))
 
+(defun whisper--loudness (audio start step)
+  "Return the average level of the 20 ms of AUDIO from the byte START.
+Only look at the samples that are STEP bytes apart."
+  (/ (cl-loop for i from start below (+ start 640) by step
+              for sample = (+ (aref audio i) (ash (aref audio (1+ i)) 8))
+              sum (if (> sample 32767) (- 65536 sample) sample))
+     (/ 640.0 step)))
+
+(defun whisper--loudnesses (audio)
+  "Return a list of the `whisper--loudness' of each 20 ms of AUDIO."
+  (cl-loop for start from 0 to (- (length audio) 640) by 640
+           collect (whisper--loudness audio start 8)))
+
+(defun whisper--speech-loudness (audio seconds)
+  "Return how loud the speech in AUDIO is, just before SECONDS."
+  (let* ((end (min (length audio) (* 640 (round (* seconds 50)))))
+         (levels (sort (whisper--loudnesses (substring audio (max 0 (- end (* 640 250))) end))
+                       #'>)))
+    (nth (/ (length levels) 10) levels)))
+
+(defun whisper--silent-p (live audio)
+  "Return non-nil if there is certainly no speech in AUDIO, the rest of LIVE.
+Some models make up text for silence.  This is only for what comes after a split
+where nothing more may have been said."
+  (when-let* ((loudness (whisper--live-loudness live)))
+    ;; Less than 0.1 s, as for the sound of a key
+    (< (cl-count-if (lambda (level) (> level (* 0.1 loudness))) (whisper--loudnesses audio))
+       5)))
+
 (defun whisper--quietest (audio seconds)
   "Return the byte position of the quietest part of AUDIO close to SECONDS.
 Times from the server are not exact, and could be in the middle of a word."
@@ -148,9 +181,7 @@ Times from the server are not exact, and could be in the middle of a word."
          best best-level)
     (cl-loop for n from (max 0 (- middle 15)) to (min last (+ middle 15))
              for start = (* n frame)
-             for level = (cl-loop for i from start below (+ start frame) by 2
-                                  for sample = (+ (aref audio i) (ash (aref audio (1+ i)) 8))
-                                  sum (if (> sample 32767) (- 65536 sample) sample))
+             for level = (whisper--loudness audio start 2)
              ;; Closest to the middle, if equal
              do (when (or (not best) (< level best-level)
                           (and (= level best-level)
@@ -205,9 +236,13 @@ nil if there is none."
 
 (defun whisper--live-show (live text)
   "Show TEXT as the preview of LIVE."
-  (let ((text (string-trim-right (replace-regexp-in-string "[[:space:]]+" " " text))))
+  (let* ((text (string-trim-right (replace-regexp-in-string "[[:space:]]+" " " text)))
+         (text-function (whisper--session-text-function whisper--session))
+         (preview (and (symbolp text-function) (get text-function 'whisper-preview))))
     (unless (whisper--session-inserted whisper--session)
       (setq text (whisper--add-prefix (string-trim-left text))))
+    (when preview
+      (setq text (funcall preview text)))
     (when (overlay-buffer (whisper--live-overlay live))
       ;; Emacs does not scroll through overlays that do not fit in the window
       (when (> (length text) 600)
@@ -217,10 +252,10 @@ nil if there is none."
         ;; Show the cursor before the text, not after
         (put-text-property 0 1 'cursor t text))
       (overlay-put (whisper--live-overlay live) 'after-string text)
-      (whisper--live-scroll live (length text)))))
+      (whisper--live-scroll live text))))
 
-(defun whisper--live-scroll (live length)
-  "Scroll for the preview of LIVE, of LENGTH characters, to be visible.
+(defun whisper--live-scroll (live text)
+  "Scroll for TEXT, the preview of LIVE, to be visible.
 Only in windows where the cursor is at the preview."
   (let* ((overlay (whisper--live-overlay live))
          (position (overlay-start overlay)))
@@ -228,8 +263,10 @@ Only in windows where the cursor is at the preview."
       (when (= (window-point window) position)
         (with-selected-window window
           (let* ((column (save-excursion (goto-char position) (current-column)))
-                 (lines (1+ (/ (+ length (% column (max 1 (window-body-width))))
-                               (max 1 (1- (window-body-width))))))
+                 (width (max 1 (1- (window-body-width))))
+                 (lines (cl-loop for line in (split-string text "\n")
+                                 for before = (% column (max 1 (window-body-width))) then 0
+                                 sum (1+ (/ (+ (length line) before) width))))
                  (row (cdr (posn-col-row (or (posn-at-point position) '(nil nil (0 . 0) 0)))))
                  (height (window-body-height)))
             ;; Text wraps before the edge with `visual-line-mode'
@@ -265,16 +302,24 @@ Otherwise keep it in LIVE until the end."
            (audio (unless (equal (whisper--modification-time) (whisper--live-old-time live))
                     (whisper--read-audio whisper--temp-file (whisper--live-offset live))))
            (seconds (/ (length audio) (float whisper--bytes-per-second))))
-      (if (< seconds 1)
-          (whisper--live-schedule live 0.2)
-        (let ((split (and whisper-live-preview-split
-                          (not whisper-translate)
-                          (not (whisper--live-no-split live))
-                          (>= seconds whisper-live-preview-split))))
+      (cond
+       ((< seconds 1)
+        (whisper--live-schedule live 0.2))
+       ((whisper--silent-p live audio)
+        (whisper--live-show live (whisper--live-text live))
+        (whisper--live-schedule live 0.2))
+       (t
+        (let* ((can-split (and whisper-live-preview-split
+                               (not whisper-translate)
+                               (not (whisper--live-no-split live))))
+               (long (and can-split (>= seconds whisper-live-preview-split)))
+               (split (or long
+                          (and can-split (whisper--session-marks whisper--session)))))
           (whisper--write-audio audio (whisper--live-file live))
           (pcase-let ((`(,url ,headers ,params)
                        (whisper--request (whisper--live-file live)
-                                         (or split whisper-segment-timestamps))))
+                                         (or split (and (whisper--timestamps-p)
+                                                        (not (whisper--live-no-split live)))))))
             (setf (whisper--live-process live)
                   (whisper--start-curl
                    `("-s" "-m" "60" ,url ,@(mapcan (lambda (p) (list "-F" p)) params))
@@ -293,17 +338,18 @@ Otherwise keep it in LIVE until the end."
                            (unwind-protect
                                (whisper--call-with-session-settings
                                 (lambda ()
-                                  (whisper--live-received live response (and split audio))))
+                                  (whisper--live-received live response (and split audio) long)))
                              (whisper--live-schedule
                               live (- whisper-live-preview-interval
-                                      (- (float-time) started))))))))))))))))
+                                      (- (float-time) started)))))))))))))))))
 
-(defun whisper--live-received (live response audio)
+(defun whisper--live-received (live response audio long)
   "Show the text in RESPONSE from the server as the preview of LIVE.
-If AUDIO, which it is for, is non-nil, split it if possible."
+If AUDIO, which it is for, is non-nil, split it where the function for marks
+says so, or if LONG is non-nil after any sentence."
   (let* ((text (and (hash-table-p response) (gethash "text" response)))
          (segments (and (stringp text) (gethash "segments" response)))
-         (split (and audio (vectorp segments)
+         (split (and audio long (vectorp segments)
                      (whisper--find-split text segments
                                           (/ (length audio)
                                              (float whisper--bytes-per-second)))))
@@ -311,9 +357,18 @@ If AUDIO, which it is for, is non-nil, split it if possible."
     (when (and split (functionp incremental)
                (not (funcall incremental (substring text 0 (car split)))))
       (setq split nil))
-    (when-let* ((function (and split (whisper--session-marks-function whisper--session))))
-      (unless (funcall function text segments (whisper--live-seconds live) split)
-        (setq split nil)))
+    (when-let* ((function (and (stringp text) (whisper--session-marks-function whisper--session)))
+                (segments (if (vectorp segments) segments []))
+                (offset (whisper--live-seconds live)))
+      (unless (and split (funcall function text segments offset split))
+        (setq split nil)
+        (let ((now (funcall function text segments offset 'preview)))
+          (when (and now audio
+                     (<= (cdr now) (/ (length audio) (float whisper--bytes-per-second)))
+                     (funcall function text segments offset now))
+            (setq split now)
+            (setf (whisper--live-loudness live)
+                  (whisper--speech-loudness audio (cdr split)))))))
     ;; Errors are otherwise ignored, as the recording is not affected
     (if (not (stringp text))
         (when (and audio (hash-table-p response))
@@ -352,7 +407,8 @@ OLD-TIME is `whisper--modification-time' from before it was started."
 
 (defun whisper--live-stop ()
   "Stop updating the live preview, but keep showing it.
-Return the file with the audio that remains to transcribe."
+Return the file with the audio that remains to transcribe, or nil if there is
+nothing more in it."
   (let ((live whisper--live)
         audio)
     (when live
@@ -363,7 +419,7 @@ Return the file with the audio that remains to transcribe."
     (if (and live
              (> (whisper--live-offset live) 0)
              (setq audio (whisper--read-audio whisper--temp-file (whisper--live-offset live))))
-        (progn
+        (unless (whisper--silent-p live audio)
           (whisper--write-audio audio (whisper--live-file live))
           (whisper--live-file live))
       whisper--temp-file)))

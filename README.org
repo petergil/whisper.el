@@ -125,8 +125,9 @@ Instead of saying a trigger word, you can press a key before the phrase:
 
 Press it again directly after the phrase to also mark where that ends. You are then asked if what was heard is only close to a phrase; otherwise it is inserted as text, like all else that is not a phrase. Pause a little when pressing the key. This needs a server and model that give times for words or segments. When you are not dictating, the command is the same as =whisper-voice-run=.
 
-Commands in dictated text run when that text is inserted: when recording stops, or earlier if =whisper-live-preview= splits the recording.
+With =whisper-live-preview=, the preview shows what phrases insert, such as new lines, and the names of commands. Commands in dictated text run when that text is inserted: when recording stops, or earlier if the live preview splits the recording. Those in =whisper-voice-live-commands= instead run as soon as you mark their end, after inserting the text before them.
 
+- =whisper-voice-live-commands=: Commands that are safe to run at once like that (default =save-buffer= and =undo=).
 - =whisper-voice-mark-seconds=: How long after the first press that another one marks the end of the phrase, and not the start of a new one (default =5=).
 - =whisper-voice-commands=: The phrases for each language, and the command they run or the text they insert.
 - =whisper-voice-triggers=: The trigger word for each language, by default "computer" in English and "dator" in Swedish.
