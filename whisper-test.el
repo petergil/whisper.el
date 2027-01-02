@@ -1517,6 +1517,7 @@ Return a list of the resulting text and the requests, first first."
       (should (equal (whisper-voice--split "Dator, Ångra det. Hej") '(whisper-test--command "Hej"))))))
 
 (defvar org-blank-before-new-entry)
+(defvar org-footnote-section)
 
 (define-derived-mode whisper-test-parent-mode text-mode "Parent")
 (define-derived-mode whisper-test-child-mode whisper-test-parent-mode "Child")
@@ -1639,7 +1640,236 @@ Four computer new subsection Five computer new subsection Six computer new secti
                          (apply #'append
                                 (mapcar #'cdr (default-value 'whisper-voice-mode-commands)))))
     (pcase-dolist (`(,_ . ,action) phrases)
-      (should (or (stringp action) (commandp action))))))
+      (pcase action
+        (`(:text ,function) (should (functionp function)))
+        (_ (should (or (stringp action) (commandp action))))))))
+
+(defvar whisper-test--texts nil "What `whisper-test--take' has been called with.")
+
+(defun whisper-test--take (text)
+  "Remember TEXT, and insert a sign of it."
+  (push text whisper-test--texts)
+  (insert "<>"))
+
+(defmacro whisper-test--with-texts (&rest body)
+  "Run BODY with a phrase that takes text."
+  (declare (indent 0) (debug t))
+  `(whisper-test--with-voice ""
+     (let ((whisper-voice-commands
+            '(("en" ("note" :text whisper-test--take) ("do it" . whisper-test--command)
+               ("new line" . "\n"))))
+           (whisper-voice--text-mark nil)
+           (whisper-test--texts nil))
+       (setq whisper--session (make-whisper--session :buffer (current-buffer)))
+       (set-marker (whisper--session-marker whisper--session) (point))
+       (set-marker (whisper--session-end-marker whisper--session) (point))
+       ,@body)))
+
+(ert-deftest whisper-test-voice-text ()
+  (pcase-dolist (`(,said ,inserted . ,texts)
+                 '(("One. Computer, note: a nice thing. Two." "One. <>Two." "a nice thing.")
+                   ("One. Computer note. A 3.5 nice\n thing" "One. <>" "A 3.5 nice thing")
+                   ("Computer, note a e.g. b! Two." "<>Two." "a e.g. b!")
+                   ("Computer, note: \"A b.\" Two." "<>Two." "\"A b.\"")
+                   ;; Up to the next phrase
+                   ("Computer note a computer new line computer note b. C" "<>\n<>C" "a" "b.")
+                   ;; Nothing said
+                   ("One. Computer, note." "One. ")
+                   ("Computer, notes. A" "Computer, notes. A")))
+    (whisper-test--with-texts
+      (whisper-voice-dictated said)
+      (sit-for 0.02)
+      (should (equal (list said (buffer-string) (reverse whisper-test--texts))
+                     (list said inserted texts)))))
+  (whisper-test--with-texts
+    ;; The text can still come, so not to be split there
+    (should-not (whisper-voice--splittable-p "One. Computer, note."))
+    (should (whisper-voice--splittable-p "One. Computer, note. A b."))
+    (should (equal (whisper-voice--preview "One. Computer, note: a b. C")
+                   "One. [note: a b.] C"))))
+
+(ert-deftest whisper-test-voice-text-kept ()
+  ;; What was said is not lost, whatever goes wrong
+  (let ((said "One. Computer, note: a b. Two."))
+    (whisper-test--with-texts
+      (let ((whisper-voice-confirm-commands '(whisper-test--take)))
+        (cl-letf (((symbol-function 'y-or-n-p) #'ignore))
+          (whisper-voice-dictated said)
+          (sit-for 0.02)))
+      (should (equal (buffer-string) "One. Computer, note: a b. Two.")))
+    (whisper-test--with-texts
+      (whisper-voice-dictated said)
+      (set-window-buffer nil (get-buffer-create "*scratch*"))
+      (sit-for 0.02)
+      (should (equal (buffer-string) "One. Computer, note: a b. Two."))
+      (should-not whisper-test--texts))
+    (whisper-test--with-texts
+      (let ((whisper--rescue-buffer-name " *whisper-test-rescued*"))
+        (cl-letf (((symbol-function 'whisper-test--take) (lambda (_) (error "Oops"))))
+          (whisper-voice-dictated said)
+          (sit-for 0.02))
+        (should (equal (buffer-string) "One. Two."))
+        (with-current-buffer whisper--rescue-buffer-name
+          (should (equal (string-trim (buffer-string)) "Computer, note: a b."))
+          (kill-buffer))))))
+
+(ert-deftest whisper-test-voice-text-alone ()
+  (whisper-test--with-texts
+    (cl-flet ((run (text &optional buffer)
+                (setq whisper-test--texts nil)
+                (whisper-voice--run-phrase text (whisper-voice--phrases)
+                                           (or buffer (current-buffer)))
+                whisper-test--texts))
+      (should (equal (run " Note: a b. C d.\n") '("a b. C d.")))
+      (should-not (run "Note."))
+      (let ((other (generate-new-buffer "whisper-test"))
+            (whisper--rescue-buffer-name " *whisper-test-rescued*"))
+        (should-not (run "Note: a b." other))
+        (kill-buffer other)
+        (with-current-buffer whisper--rescue-buffer-name
+          (should (equal (string-trim (buffer-string)) "Note: a b."))
+          (kill-buffer)))
+      (cl-letf (((symbol-function 'y-or-n-p) #'ignore))
+        (should-not (run "Notes: a b."))))))
+
+(ert-deftest whisper-test-voice-text-marked ()
+  (whisper-test--with-texts
+    (let ((text "One. Note, a b. C d e. F g.")
+          (segments (whisper-test--segments
+                     '(("One." 0 1)) '((" Note," 2 3) (" a" 3 4) (" b." 4 5))
+                     '((" C" 6 7) (" d" 7 8) (" e." 8 9)) '((" F" 10 11) (" g." 11 12)))))
+      (cl-flet ((try (mark &optional split)
+                  (setq whisper--session (make-whisper--session :marks (list mark)))
+                  (let* ((text (copy-sequence text))
+                         (found (whisper-voice--find-marked text segments 0 split)))
+                    (and found
+                         (mapcar (lambda (piece)
+                                   (if (whisper-voice--call-p piece)
+                                       (list (whisper-voice--call-text piece)
+                                             (whisper-voice--call-heard piece))
+                                     piece))
+                                 (let ((whisper-voice-triggers nil))
+                                   (whisper-voice--split text)))))))
+        ;; The rest of the sentence, or all that is marked
+        (should (equal (try '(1.5)) '("One. " ("a b." "Note, a b.") "C d e. F g.")))
+        (should (equal (try '(1.5 . 9.5)) '("One. " ("a b. C d e." "Note, a b. C d e.") "F g.")))
+        ;; Times that are a little wrong
+        (dolist (end '(8.2 10.7))
+          (should (equal (car (nth 1 (try (cons 1.5 end)))) "a b. C d e.")))
+        (should (equal (try '(1.5 . 2.9)) '("One. " ("" "Note,") "a b. C d e. F g.")))
+        ;; Not split in the text
+        (should-not (try '(1.5 . 9.5) '(15 . 5.5)))
+        (should (try '(1.5 . 9.5) '(22 . 9.5)))
+        ;; Something else was said first
+        (should (equal (try '(-1 . 9.5)) '("One. " ("a b. C d e." "Note, a b. C d e.") "F g.")))
+        (setq text "One. Two a b. Note d e. F g.")
+        (setq segments (whisper-test--segments
+                        '(("One." 0 1)) '((" Two" 2 3) (" a" 3 4) (" b." 4 5))
+                        '((" Note" 6 7) (" d" 7 8) (" e." 8 9)) '((" F" 10 11) (" g." 11 12))))
+        (should (equal (try '(1.5 . 9.5)) (list text))))
+      ;; Close to the phrase
+      (let* ((text (copy-sequence "One. Nota a b."))
+             (piece (progn
+                      (setq whisper--session (make-whisper--session :marks (list (cons 1.5 6))))
+                      (whisper-voice--find-marked
+                       text (whisper-test--segments '(("One." 0 1))
+                                                    '((" Nota" 2 3) (" a" 3 4) (" b." 4 5)))
+                       0)
+                      (cadr (whisper-voice--split text)))))
+        (should (equal (whisper-voice--unsure-heard piece) "Nota a b."))
+        (dolist (answer '(t nil))
+          (erase-buffer)
+          (setq whisper-test--texts nil)
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) answer)))
+            (whisper-voice--perform (list "One. " piece "C") (point-marker)))
+          (should (equal (list (buffer-string) whisper-test--texts)
+                         (if answer '("One. <>C" ("a b.")) '("One. Nota a b. C" nil)))))))))
+
+(ert-deftest whisper-test-voice-text-time ()
+  ;; There is more time to mark the end when the phrase has been recognized
+  (whisper-test--with-texts
+    (let* ((seconds 20)
+           (mark (list 1.5))
+           (segments (whisper-test--segments '(("Note" 2 3) (" a." 3 4)))))
+      (setf (whisper--session-marks whisper--session) (list mark))
+      (cl-letf (((symbol-function 'whisper--recorded-seconds) (lambda () seconds))
+                ((symbol-function 'whisper-recording-p) #'always))
+        (should-not (whisper-voice--open-mark))
+        (whisper-voice--find-marked (copy-sequence "Do it.") (whisper-test--segments '(("Do" 2 3) (" it." 3 4)))
+                                    0 'preview)
+        (should-not (whisper-voice--open-mark))
+        (whisper-voice--find-marked (copy-sequence "Note a.") segments 0 'preview)
+        (should (eq (whisper-voice--open-mark) mark))
+        (setq seconds 32)
+        (should-not (whisper-voice--open-mark))))))
+
+(ert-deftest whisper-test-voice-live-text ()
+  ;; Run at once, if it is one of the commands for that
+  (whisper-test--with-texts
+    (dolist (whisper-voice-live-commands '((whisper-test--take) nil))
+      (setf (whisper--session-marks whisper--session) (list (cons 1.5 6)))
+      (should (equal (whisper-voice--find-marked
+                      (copy-sequence "Note a b. C")
+                      (whisper-test--segments '(("Note" 2 3) (" a" 3 4) (" b." 4 5)) '((" C" 7 8)))
+                      0 'preview)
+                     (and whisper-voice-live-commands '(9 . 6)))))))
+
+(ert-deftest whisper-test-voice-next-part ()
+  ;; No extra space first on a line, or after one, in what is said next
+  (pcase-dolist (`(,end . ,expected) '(("\n" . "One.\nTwo") (" " . "One. Two") ("!" . "One.! Two")))
+    (whisper-test--with-texts
+      (insert "One.")
+      (set-marker (whisper--session-end-marker whisper--session) (point))
+      (setf (whisper--session-inserted whisper--session) "One.")
+      (cl-letf (((symbol-function 'whisper-recording-p) #'always)
+                ((symbol-function 'whisper-test--take) (lambda (_) (insert end))))
+        (whisper-voice-dictated "Computer, note a.")
+        (sit-for 0.02)
+        (should (equal (buffer-string) (concat "One." end)))
+        (should (equal (concat (buffer-string) (whisper--separate "Two")) expected))))))
+
+(defun whisper-test--after-call (mode before function &rest texts)
+  "Return the buffer after calling FUNCTION with each of TEXTS in MODE.
+BEFORE is there first.  \"|\" in it, and in the value, is where point is."
+  (with-temp-buffer
+    (when (eq mode 'org-mode) (org-mode))
+    (insert before)
+    (when (search-backward "|" nil t) (delete-char 1))
+    (dolist (text texts) (funcall function text))
+    (insert "|")
+    (buffer-string)))
+
+(ert-deftest whisper-test-voice-org-text ()
+  (require 'org)
+  (should (equal (whisper-test--after-call
+                  'org-mode "* A\nOne. |" #'whisper-voice-org-footnote "a b." "c")
+                 "* A\nOne.[fn:1][fn:2] |\n\n* Footnotes\n[fn:2] c\n\n[fn:1] a b.\n"))
+  (let ((org-footnote-section nil))
+    (should (equal (whisper-test--after-call
+                    'org-mode "* A\nOne.| Two.\n* B\n" #'whisper-voice-org-footnote "a")
+                   "* A\nOne.[fn:1] | Two.\n\n[fn:1] a\n* B\n")))
+  ;; Nothing is changed then
+  (with-temp-buffer
+    (org-mode)
+    (insert "* A\n")
+    (should-error (whisper-voice-org-footnote "a") :type 'user-error)
+    (should (equal (buffer-string) "* A\n")))
+  (should (equal (whisper-test--after-call 'org-mode "One. |" #'whisper-voice-org-quote "a b." "c")
+                 "One.\n#+begin_quote\na b.\n#+end_quote\n#+begin_quote\nc\n#+end_quote\n|"))
+  (should (equal (whisper-test--after-call 'org-mode "|" #'whisper-voice-org-comment "* a")
+                 "#+begin_comment\n,* a\n#+end_comment\n|")))
+
+(ert-deftest whisper-test-voice-markdown-footnote ()
+  (should (equal (whisper-test--after-call
+                  nil "One. |" #'whisper-voice-markdown-footnote "a b." "c")
+                 "One.[^1][^2] |\n\n[^1]: a b.\n[^2]: c\n"))
+  (should (equal (whisper-test--after-call
+                  nil "A[^7][^2]. |\nB\n\n[^7]: x\n" #'whisper-voice-markdown-footnote "a")
+                 "A[^7][^2].[^8] |\nB\n\n[^7]: x\n[^8]: a\n"))
+  (should (equal (whisper-test--after-call nil "A |\n\n" #'whisper-voice-markdown-footnote "a")
+                 "A[^1] |\n\n[^1]: a\n"))
+  (should-error (whisper-test--after-call nil "|" #'whisper-voice-markdown-footnote "a")
+                :type 'user-error))
 
 (defun whisper-test--marked (text segments marks &optional split)
   "Return the pieces of TEXT with MARKS in it, or nil if it must not be split.

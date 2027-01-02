@@ -39,8 +39,11 @@
 (declare-function org-current-level "org" ())
 (declare-function org-do-demote "org" ())
 (declare-function org-do-promote "org" ())
+(declare-function org-footnote-new "org-footnote" ())
 (declare-function org-get-valid-level "org-macs" (level &optional change))
 (declare-function org-insert-heading "org" (&optional arg invisible-ok level))
+(defvar org-footnote-auto-label)
+(defvar org-footnote-define-inline)
 
 (defcustom whisper-voice-commands
   '(("en"
@@ -59,12 +62,18 @@
 The languages are values of `whisper-language', or t for phrases to use with
 any language.  If that is \"auto\", the phrases of all languages are used.
 
-A phrase either runs a command or inserts a string.  Upper case and punctuation
+A phrase either runs a command or inserts a string.  It can also be for a list
+of `:text' and a function, which is called with what is said after the phrase:
+the rest of the sentence or, if `whisper-voice-mark' is used after it, all up to
+there.  Upper case and punctuation
 in phrases do not matter."
   :type '(alist :key-type (choice (const :tag "Any language" t) string)
                 :value-type (alist :key-type (string :tag "Phrase")
                                    :value-type (choice (string :tag "Insert")
-                                                       (function :tag "Command"))))
+                                                       (function :tag "Command")
+                                                       (list :tag "Command with text"
+                                                             (const :format "" :text)
+                                                             function))))
   :group 'whisper)
 
 (defcustom whisper-voice-mode-commands
@@ -72,29 +81,39 @@ in phrases do not matter."
      ("en"
       ("new section" . whisper-voice-org-section)
       ("new subsection" . whisper-voice-org-subsection)
-      ("new item" . "\n- "))
+      ("new item" . "\n- ")
+      ("new footnote" :text whisper-voice-org-footnote)
+      ("quote" :text whisper-voice-org-quote)
+      ("comment" :text whisper-voice-org-comment))
      ("sv"
       ("nytt avsnitt" . whisper-voice-org-section)
       ("nytt underavsnitt" . whisper-voice-org-subsection)
-      ("ny punkt" . "\n- ")))
+      ("ny punkt" . "\n- ")
+      ("ny fotnot" :text whisper-voice-org-footnote)
+      ("citat" :text whisper-voice-org-quote)
+      ("kommentar" :text whisper-voice-org-comment)))
     (markdown-mode
      ("en"
       ("new section" . "\n\n## ")
       ("new subsection" . "\n\n### ")
-      ("new item" . "\n- "))
+      ("new item" . "\n- ")
+      ("new footnote" :text whisper-voice-markdown-footnote))
      ("sv"
       ("nytt avsnitt" . "\n\n## ")
       ("nytt underavsnitt" . "\n\n### ")
-      ("ny punkt" . "\n- ")))
+      ("ny punkt" . "\n- ")
+      ("ny fotnot" :text whisper-voice-markdown-footnote)))
     (markdown-ts-mode
      ("en"
       ("new section" . "\n\n## ")
       ("new subsection" . "\n\n### ")
-      ("new item" . "\n- "))
+      ("new item" . "\n- ")
+      ("new footnote" :text whisper-voice-markdown-footnote))
      ("sv"
       ("nytt avsnitt" . "\n\n## ")
       ("nytt underavsnitt" . "\n\n### ")
-      ("ny punkt" . "\n- "))))
+      ("ny punkt" . "\n- ")
+      ("ny fotnot" :text whisper-voice-markdown-footnote))))
   "Phrases to say in some major modes, for each language, and what they do.
 For each mode, this is as `whisper-voice-commands', which still applies for
 other phrases.  Modes that are derived from a mode have its phrases too, but
@@ -106,7 +125,10 @@ The mode is that of the buffer where recording was started."
                 (alist :key-type (choice (const :tag "Any language" t) string)
                        :value-type (alist :key-type (string :tag "Phrase")
                                           :value-type (choice (string :tag "Insert")
-                                                              (function :tag "Command")))))
+                                                              (function :tag "Command")
+                                                              (list :tag "Command with text"
+                                                                    (const :format "" :text)
+                                                                    function)))))
   :group 'whisper)
 
 (defcustom whisper-voice-triggers '(("en" . "computer") ("sv" . "dator"))
@@ -136,6 +158,12 @@ These also wait if that is nil, or if they are in
 (defcustom whisper-voice-mark-seconds 5
   "Longest time between the two uses of `whisper-voice-mark' for a phrase.
 After this, using it again instead marks the start of another phrase."
+  :type 'number
+  :group 'whisper)
+
+(defcustom whisper-voice-mark-text-seconds 30
+  "As `whisper-voice-mark-seconds', for phrases that are followed by text.
+This needs `whisper-live-preview', for the phrase to be recognized in time."
   :type 'number
   :group 'whisper)
 
@@ -182,9 +210,37 @@ If a phrase is there more than once, the first one counts."
   (heard nil :documentation "What was heard.")
   (phrase nil :documentation "The closest phrase, and what it does."))
 
+(cl-defstruct whisper-voice--call
+  "A function to call with what was said after a phrase."
+  (function nil :documentation "The function.")
+  (phrase nil :documentation "The phrase.")
+  (text nil :documentation "What was said after it.")
+  (heard nil :documentation "All that was heard."))
+
+(defun whisper-voice--resolve (phrase text heard)
+  "Return PHRASE, a cons of that and what it does, for when TEXT is after it.
+HEARD is all that was heard.  Only what it does can be different."
+  (pcase phrase
+    (`(,name :text ,function)
+     (cons name (make-whisper-voice--call
+                 :function function :phrase name :heard heard
+                 :text (string-trim (replace-regexp-in-string "[[:space:]]+" " " text)))))
+    (_ phrase)))
+
+(defun whisper-voice--heard (action)
+  "Return what was heard for ACTION, if that is not to be lost."
+  (cond ((whisper-voice--unsure-p action) (whisper-voice--unsure-heard action))
+        ((whisper-voice--call-p action) (whisper-voice--call-heard action))))
+
+(defun whisper-voice--terminal-p ()
+  "Return non-nil if the text in the current buffer is not its own."
+  (memq major-mode '(ghostel-mode vterm-mode eat-mode exwm-mode)))
+
 (defun whisper-voice--name (command)
   "Return the name of COMMAND for messages."
-  (cond ((whisper-voice--unsure-p command)
+  (cond ((whisper-voice--call-p command)
+         (whisper-voice--name (whisper-voice--call-function command)))
+        ((whisper-voice--unsure-p command)
          (whisper-voice--name (cdr (whisper-voice--unsure-phrase command))))
         ((stringp command) (format "%S" command))
         ((symbolp command) (symbol-name command))
@@ -205,6 +261,7 @@ Return nil if the user declines."
   (cond
    ((stringp action) (whisper--insert-text action) t)
    ((whisper-voice--unsure-p action) (whisper-voice--ask action))
+   ((whisper-voice--call-p action) (whisper-voice--call action))
    ((and (memq action whisper-voice-confirm-commands)
          (not (y-or-n-p (format "Run %s? " (whisper-voice--name action)))))
     nil)
@@ -215,6 +272,25 @@ Return nil if the user declines."
     (command-execute action 'record)
     (undo-boundary)
     t)))
+
+(defun whisper-voice--call (call)
+  "Call the function in CALL, a `whisper-voice--call', with its text.
+Return nil if there is none, or if the user declines."
+  (let ((function (whisper-voice--call-function call))
+        (text (whisper-voice--call-text call)))
+    (cond
+     ((string-empty-p text)
+      (message "Nothing was said after \"%s\"" (whisper-voice--call-phrase call))
+      nil)
+     ((and (memq function whisper-voice-confirm-commands)
+           (not (y-or-n-p (format "Run %s? " (whisper-voice--name function)))))
+      (whisper--insert-text (concat (whisper-voice--call-heard call) " "))
+      nil)
+     (t
+      (message "Voice command: %s" (whisper-voice--name function))
+      (funcall function text)
+      (undo-boundary)
+      t))))
 
 (defun whisper-voice--ask-p (heard phrase)
   "Ask if HEARD is supposed to be PHRASE, a cons of that and what it does."
@@ -229,7 +305,7 @@ Otherwise insert what was heard, as it is what was said."
     (if (ignore-error quit (whisper-voice--ask-p heard phrase))
         (let ((action (cdr phrase)))
           (when (and (stringp action) (string-prefix-p "\n" action)
-                     (not (memq major-mode '(ghostel-mode vterm-mode eat-mode exwm-mode))))
+                     (not (whisper-voice--terminal-p)))
             (delete-horizontal-space t))
           (whisper-voice--act action))
       (whisper--insert-text (concat heard " "))
@@ -271,7 +347,81 @@ Otherwise a heading after a subsection would be one too."
   (interactive)
   (whisper-voice--org-heading 1))
 
+(defun whisper-voice-org-footnote (text)
+  "Insert an Org footnote with TEXT, and stay after the reference to it."
+  (delete-horizontal-space t)
+  ;; At the start of a line, it would be a definition
+  (when (bolp)
+    (user-error "No text to add a footnote to"))
+  (insert " ")
+  (let ((after (point-marker))
+        (org-footnote-auto-label t)
+        (org-footnote-define-inline nil)
+        (inhibit-message t))
+    (backward-char)
+    (save-excursion
+      (org-footnote-new)
+      (delete-horizontal-space)
+      (insert " " text))
+    (goto-char after)
+    (set-marker after nil)))
+
+(defun whisper-voice--org-block (type text)
+  "Insert an Org block of TYPE with TEXT, and go to the line after it."
+  (delete-horizontal-space t)
+  (unless (bolp)
+    (insert "\n"))
+  (insert "#+begin_" type "\n"
+          ;; Or it would be taken for a heading, for example
+          (if (string-match-p "\\`\\(?:\\*+ \\|#\\+\\)" text) "," "")
+          text "\n#+end_" type "\n"))
+
+(defun whisper-voice-org-quote (text)
+  "Insert an Org quote block with TEXT."
+  (whisper-voice--org-block "quote" text))
+
+(defun whisper-voice-org-comment (text)
+  "Insert an Org comment block with TEXT."
+  (whisper-voice--org-block "comment" text))
+
+;;;; Commands for Markdown
+
+(defun whisper-voice-markdown-footnote (text)
+  "Insert a Markdown footnote with TEXT, and stay after the reference to it."
+  (delete-horizontal-space t)
+  (when (bolp)
+    (user-error "No text to add a footnote to"))
+  (save-restriction
+    (widen)
+    (let ((number (save-excursion
+                    (goto-char (point-min))
+                    (1+ (cl-loop while (re-search-forward "\\[\\^\\([0-9]+\\)\\]" nil t)
+                                 maximize (string-to-number (match-string 1)) into last
+                                 finally return (or last 0))))))
+      (insert (format "[^%d] " number))
+      (save-excursion
+        (goto-char (point-max))
+        (let ((end (point)))
+          (beginning-of-line)
+          (skip-chars-backward "\n")
+          (beginning-of-line)
+          (let ((after-footnote (looking-at-p "\\[\\^[0-9]+\\]:")))
+            (goto-char end)
+            (unless (bolp)
+              (insert "\n"))
+            (unless (or after-footnote (looking-back "\n\n" (- (point) 2)))
+              (insert "\n"))))
+        (insert (format "[^%d]: %s\n" number text))))))
+
 ;;;; Only a phrase
+
+(defconst whisper-voice--separator "[^[:alnum:]]+"
+  "Regexp for what is between words.")
+
+(defun whisper-voice--words-regexp (string)
+  "Return a regexp for the words in STRING, with anything between them."
+  (mapconcat #'regexp-quote (split-string (whisper-voice--normalize string))
+             whisper-voice--separator))
 
 (defun whisper-voice--closest (heard phrases)
   "Return the element of PHRASES that is almost what was HEARD, if any."
@@ -283,15 +433,32 @@ Otherwise a heading after a subsection would be one too."
           (setq best phrase
                 best-distance distance))))))
 
+(defun whisper-voice--before-text (text phrases)
+  "Return the one of PHRASES that TEXT starts with, if it takes more text.
+What it does is then to call its function with the rest."
+  (let ((case-fold-search t))
+    (cl-loop for phrase in phrases
+             when (and (eq (car-safe (cdr phrase)) :text)
+                       (string-match (concat "\\`[^[:alnum:]]*"
+                                             (whisper-voice--words-regexp (car phrase))
+                                             "\\(?:[^[:alnum:]]+\\|\\'\\)")
+                                     text))
+             return (whisper-voice--resolve phrase (substring text (match-end 0))
+                                            (string-trim text)))))
+
 (defun whisper-voice--run-phrase (text phrases buffer)
   "Do what the phrase TEXT in PHRASES says, if BUFFER is still selected."
   (let* ((heard (whisper-voice--normalize text))
-         (exact (assoc heard phrases))
-         (match (or exact (whisper-voice--closest heard phrases))))
+         (exact (or (whisper-voice--before-text text phrases) (assoc heard phrases)))
+         (match (or exact
+                    (when-let* ((phrase (whisper-voice--closest heard phrases)))
+                      (whisper-voice--resolve phrase "" (string-trim text))))))
     (cond
      ((not match)
       (message "No voice command for \"%s\"" (string-trim text)))
      ((not (whisper-voice--selected-p buffer))
+      (when (whisper-voice--heard (cdr match))
+        (whisper--rescue text))
       (message "Did not %s, as you have switched buffer" (whisper-voice--describe (cdr match))))
      ((or exact
           (whisper-voice--ask-p (string-trim text) match))
@@ -319,37 +486,54 @@ recording."
 
 (defun whisper-voice--regexp (phrases)
   "Return a regexp for a trigger word followed by one of PHRASES as group 1."
-  (let ((separator "[^[:alnum:]]+"))
-    (cl-flet ((words (string)
-                (mapconcat #'regexp-quote (split-string (whisper-voice--normalize string))
-                           separator)))
-      (concat "\\b\\(?:"
-              (mapconcat #'words (whisper-voice--for-language whisper-voice-triggers) "\\|")
-              "\\)" separator "\\("
-              ;; Longest first, in case one is the start of another
-              (mapconcat #'words
-                         (sort (mapcar #'car phrases)
-                               (lambda (a b) (> (length a) (length b))))
-                         "\\|")
-              "\\)\\b[.,;:!?]*"))))
+  (concat "\\b\\(?:"
+          (mapconcat #'whisper-voice--words-regexp
+                     (whisper-voice--for-language whisper-voice-triggers) "\\|")
+          "\\)" whisper-voice--separator "\\("
+          ;; Longest first, in case one is the start of another
+          (mapconcat #'whisper-voice--words-regexp
+                     (sort (mapcar #'car phrases)
+                           (lambda (a b) (> (length a) (length b))))
+                     "\\|")
+          "\\)\\b[.,;:!?]*"))
+
+(defun whisper-voice--sentence-end (text position)
+  "Return the position after the sentence in TEXT that is at POSITION."
+  (let ((case-fold-search nil))
+    (if (string-match (concat "\\([.!?…]+[\"'”’»)]*\\)"
+                              "\\(?:[[:space:]]+[^[:lower:][:space:]]\\|[[:space:]]*\\'\\)"
+                              "\\|[。！？]+")
+                      text position)
+        (or (match-end 1) (match-end 0))
+      (length text))))
 
 (defun whisper-voice--triggered (text)
   "Return where there are phrases after a trigger word in TEXT.
 This is a list of (START END ACTION)."
   (let ((phrases (whisper-voice--phrases))
         (case-fold-search t)
-        (start 0)
+        (position 0)
         found)
     (when (and phrases (whisper-voice--for-language whisper-voice-triggers))
       (with-syntax-table (standard-syntax-table)
         (let ((regexp (whisper-voice--regexp phrases)))
-          (while (string-match regexp text start)
-            (setq start (match-end 0))
-            (push (list (match-beginning 0) start
-                        (cdr (assoc (save-match-data
-                                      (whisper-voice--normalize (match-string 1 text)))
-                                    phrases)))
-                  found)))))
+          (while (string-match regexp text position)
+            (let* ((start (match-beginning 0))
+                   (after (match-end 0))
+                   (phrase (assoc (save-match-data
+                                    (whisper-voice--normalize (match-string 1 text)))
+                                  phrases)))
+              (setq position after)
+              (when (eq (car-safe (cdr phrase)) :text)
+                (setq position (min (whisper-voice--sentence-end text after)
+                                    ;; The next phrase
+                                    (if (string-match regexp text after)
+                                        (match-beginning 0)
+                                      (length text)))
+                      phrase (whisper-voice--resolve
+                              phrase (substring text after position)
+                              (string-trim (substring text start position)))))
+              (push (list start position (cdr phrase)) found))))))
     (nreverse found)))
 
 (defun whisper-voice--marked (text)
@@ -408,15 +592,19 @@ If recording goes on, what is said next goes where point is now."
       (when (and (buffer-live-p buffer) (eq buffer (marker-buffer end)))
         (with-current-buffer buffer
           (set-marker end (point))
+          ;; For no space to be added after what ends with one, or a new line
+          (when (and (not (whisper-voice--terminal-p))
+                     (memq (char-before) '(?\s ?\n)))
+            (setf (whisper--session-inserted whisper--session) (string (char-before))))
           (when whisper--live
             (move-overlay (whisper--live-overlay whisper--live) (point) (point))))))))
 
 (defun whisper-voice--strings (pieces)
-  "Return the strings in PIECES as one, with what was heard of unsure phrases."
+  "Return the strings in PIECES as one, with what was heard of some others."
   (mapconcat (lambda (piece)
                (cond ((stringp piece) piece)
-                     ((whisper-voice--unsure-p piece)
-                      (concat (whisper-voice--unsure-heard piece) " "))
+                     ((whisper-voice--heard piece)
+                      (concat (whisper-voice--heard piece) " "))
                      (t "")))
              pieces ""))
 
@@ -450,6 +638,8 @@ START is a marker for where the whole dictation started."
                    (whisper--rescue piece)
                    (message "%s.  The text is in %s" (error-message-string err)
                             whisper--rescue-buffer-name))
+               (when (whisper-voice--heard piece)
+                 (whisper--rescue (whisper-voice--heard piece)))
                (message "Voice command %s failed: %s" (whisper-voice--name piece)
                         (error-message-string err))))))
         (whisper-voice--performed buffer)))
@@ -496,11 +686,15 @@ and the text leave it, whatever `whisper-return-cursor' is."
                    (copy-marker (whisper--session-marker whisper--session))))))
 
 (defun whisper-voice--splittable-p (text)
-  "Return nil if TEXT ends with a trigger word, with the phrase still to come."
-  (let ((words (split-string (whisper-voice--normalize text))))
-    (not (member (car (last words))
-                 (mapcar #'whisper-voice--normalize
-                         (whisper-voice--for-language whisper-voice-triggers))))))
+  "Return nil if TEXT ends with a trigger word, with the phrase still to come.
+Also if it ends with a phrase where the text after it is still to come."
+  (let ((words (split-string (whisper-voice--normalize text)))
+        (last (car (last (whisper-voice--split text)))))
+    (not (or (member (car (last words))
+                     (mapcar #'whisper-voice--normalize
+                             (whisper-voice--for-language whisper-voice-triggers)))
+             (and (whisper-voice--call-p last)
+                  (string-empty-p (whisper-voice--call-text last)))))))
 
 ;; Insert text during recording with `whisper-live-preview'
 (put 'whisper-voice-dictated 'whisper-incremental #'whisper-voice--splittable-p)
@@ -560,6 +754,13 @@ If there are only times for whole segments, those of words are estimated."
      (/ (+ (whisper-voice--word-from word) (whisper-voice--word-to word)) 2.0)
      (cdr mark)))
 
+(defun whisper-voice--between (words mark first)
+  "Return the indexes of the WORDS from FIRST that were said in MARK."
+  (when (cdr mark)
+    (cl-loop for n from first below (length words)
+             when (whisper-voice--between-p (aref words n) mark)
+             collect n)))
+
 (defun whisper-voice--candidates (words phrases mark first)
   "Return what in WORDS could be what MARK is for, as a list of (START . END).
 These are indexes in WORDS.  Each has as many words as one of PHRASES, and
@@ -569,10 +770,7 @@ starts at FIRST or later."
                                                             (- from 0.1)))
                                          words :start first)
                          (length words)))
-               (between (and to (cl-loop for n from first below (length words)
-                                         for word = (aref words n)
-                                         when (whisper-voice--between-p word mark)
-                                         collect n)))
+               (between (whisper-voice--between words mark first))
                (lengths (seq-uniq (mapcar (lambda (phrase) (length (split-string (car phrase))))
                                           phrases))))
     ;; Some models give times up to a second too early, but then for all of the
@@ -584,49 +782,90 @@ starts at FIRST or later."
                              when (and (<= end (length words))
                                        (> (whisper-voice--word-to (aref words (1- end))) from)
                                        (if to
-                                           (and (cl-some (lambda (n) (< (1- start) n end)) between)
-                                                ;; Not only a part of what was said
-                                                (<= (cl-count-if-not (lambda (n) (< (1- start) n end))
-                                                                     between)
-                                                    2))
+                                           (cl-some (lambda (n) (< (1- start) n end)) between)
                                          (<= start next)))
                              collect (cons start end)))))
 
-(defun whisper-voice--find-phrase (words mark first)
+(defun whisper-voice--text-end (words text mark first)
+  "Return the index in WORDS after the text that belongs to a phrase in MARK.
+WORDS are those in TEXT, and FIRST is the index after the phrase."
+  (if (not (cdr mark))
+      (let ((end (whisper-voice--sentence-end
+                  text (whisper-voice--after-word text (aref words (1- first))))))
+        (or (cl-position-if (lambda (word) (>= (whisper-voice--word-start word) end))
+                            words :start first)
+            (length words)))
+    (let* ((last (car (last (whisper-voice--between words mark first))))
+           (end (if last (1+ last) first)))
+      (if (not last)
+          first
+        ;; Times are not always exact, and more often too early, so prefer the end
+        ;; of a sentence close to it
+        (or (cl-loop for n in (list end (1- end) (1+ end) (- end 2) (+ end 2))
+                     when (and (< first n) (<= n (length words))
+                               (string-match-p "\\`[.!?…。！？]"
+                                               (substring text (whisper-voice--word-end
+                                                                (aref words (1- n))))))
+                     return n)
+            end)))))
+
+(defun whisper-voice--find-phrase (words text mark first)
   "Find the phrase in WORDS that MARK is for, at index FIRST or later.
-MARK is a cons of the times where it starts and ends, or nil instead of the
-latter.  Return a list of the indexes in WORDS where the phrase starts and ends
-and what to do, or nil if there is none."
+WORDS are those in TEXT.  MARK is a cons of the times where it starts and ends,
+or nil instead of the latter.  Return a list of the indexes in WORDS where the
+phrase, and any text belonging to it, starts and ends and what to do, or nil if
+there is none."
   (let* ((phrases (whisper-voice--phrases))
-         (candidates (whisper-voice--candidates words phrases mark first))
+         (between (whisper-voice--between words mark first))
          best best-score)
-    (cl-flet ((heard (start end)
-                (mapconcat #'whisper-voice--word-text (seq-subseq words start end) " ")))
-      (pcase-dolist (`(,start . ,end) candidates)
-        (let* ((heard (heard start end))
-               (exact (assoc heard phrases))
-               ;; Only ask when it is clear what was meant as a phrase
-               (phrase (or exact (and (cdr mark) (whisper-voice--closest heard phrases))))
-               (score (and phrase
-                           (list (string-distance heard (car phrase))
-                                 (abs (- (whisper-voice--word-from (aref words start)) (car mark)))
-                                 (- start end)))))
-          (when (and phrase
-                     (or (not best)
-                         (cl-loop for a in score for b in best-score
-                                  unless (= a b) return (< a b))))
-            (setq best-score score
-                  best (list start end
-                             (if exact (cdr exact)
-                               (make-whisper-voice--unsure :heard heard :phrase phrase)))))))
-      best)))
+    (pcase-dolist (`(,start . ,end) (whisper-voice--candidates words phrases mark first))
+      (let* ((heard (mapconcat #'whisper-voice--word-text (seq-subseq words start end) " "))
+             (exact (assoc heard phrases))
+             ;; Only ask when it is clear what was meant as a phrase
+             (phrase (or exact (and (cdr mark) (whisper-voice--closest heard phrases))))
+             (takes-text (eq (car-safe (cdr phrase)) :text))
+             (score (and phrase
+                         (list (string-distance heard (car phrase))
+                               (abs (- (whisper-voice--word-from (aref words start)) (car mark)))
+                               (- start end)))))
+        (when (and phrase
+                   ;; Not only a part of what was said
+                   (<= (cl-count-if (lambda (n) (or (< n start) (and (>= n end) (not takes-text))))
+                                    between)
+                       2)
+                   (or (not best)
+                       (cl-loop for a in score for b in best-score
+                                unless (= a b) return (< a b))))
+          (setq best-score score
+                best (list start end phrase exact)))))
+    (pcase best
+      (`(,start ,end ,phrase ,exact)
+       (when (eq (car-safe (cdr phrase)) :text)
+         (let ((last (whisper-voice--text-end words text mark end)))
+           (setq phrase (whisper-voice--resolve
+                         phrase
+                         (substring text
+                                    (whisper-voice--after-word text (aref words (1- end)))
+                                    (whisper-voice--after-word text (aref words (1- last))))
+                         (substring text
+                                    (whisper-voice--word-start (aref words start))
+                                    (whisper-voice--after-word text (aref words (1- last)))))
+                 end last)))
+       (list start end (if exact (cdr phrase)
+                         (make-whisper-voice--unsure :phrase phrase)))))))
+
+(defvar whisper-voice--text-mark nil
+  "The last mark that is for a phrase followed by text, if that is known.")
 
 (defun whisper-voice--open-mark ()
   "Return the last mark if using `whisper-voice-mark' now would end it."
   (when-let* (((whisper-recording-p))
               (mark (and whisper--session (car (whisper--session-marks whisper--session)))))
     (and (not (cdr mark))
-         (<= (- (whisper--recorded-seconds) (car mark)) whisper-voice-mark-seconds)
+         (<= (- (whisper--recorded-seconds) (car mark))
+             (if (eq mark whisper-voice--text-mark)
+                 (max whisper-voice-mark-seconds whisper-voice-mark-text-seconds)
+               whisper-voice-mark-seconds))
          mark)))
 
 (defun whisper-voice--find-marked (text segments offset &optional split)
@@ -638,13 +877,16 @@ SEGMENTS, OFFSET, SPLIT and the value are as for the function in
         (whisper-voice--find-live text words offset)
       (whisper-voice--find-final text words offset split))))
 
+(defun whisper-voice--after-word (text word)
+  "Return the position in TEXT after WORD and any punctuation."
+  (string-match "[.,;:!?…]*[\"'”’»)]*" text (whisper-voice--word-end word))
+  (match-end 0))
+
 (defun whisper-voice--put-mark (text words start end action)
   "Mark the words from START to END of WORDS in TEXT as meaning ACTION.
 Return the position after them and any punctuation."
   (let ((from (whisper-voice--word-start (aref words start)))
-        (to (progn (string-match "[.,;:!?]*" text
-                                 (whisper-voice--word-end (aref words (1- end))))
-                   (match-end 0))))
+        (to (whisper-voice--after-word text (aref words (1- end)))))
     (when (whisper-voice--unsure-p action)
       (setf (whisper-voice--unsure-heard action) (substring text from to)))
     (put-text-property from to 'whisper-voice-mark (list action) text)
@@ -657,14 +899,19 @@ if it is certain that nothing else was said before its end."
   (let ((first 0)
         now)
     (dolist (mark (reverse (whisper--session-marks whisper--session)) now)
-      (pcase (whisper-voice--find-phrase words mark first)
+      (pcase (whisper-voice--find-phrase words text mark first)
         (`(,start ,end ,action)
          (setq first end)
-         (let ((position (whisper-voice--put-mark text words start end action)))
+         (let ((position (whisper-voice--put-mark text words start end action))
+               (command (if (whisper-voice--call-p action)
+                            (whisper-voice--call-function action)
+                          action)))
+           (when (and (not (cdr mark)) (whisper-voice--call-p action))
+             (setq whisper-voice--text-mark mark))
            (when (and (not now)
                       (cdr mark)
-                      (memq action whisper-voice-live-commands)
-                      (not (memq action whisper-voice-confirm-commands))
+                      (memq command whisper-voice-live-commands)
+                      (not (memq command whisper-voice-confirm-commands))
                       (not (cl-some (lambda (word) (whisper-voice--between-p word mark))
                                     (seq-subseq words end))))
              (setq now (cons position (- (cdr mark) offset))))))))))
@@ -678,7 +925,7 @@ SPLIT and the value are as for `whisper-voice--find-marked'."
         (ok (not (and split (whisper-voice--open-mark))))
         found missing remaining)
     (dolist (mark (reverse (whisper--session-marks whisper--session)))
-      (pcase (whisper-voice--find-phrase words mark first)
+      (pcase (whisper-voice--find-phrase words text mark first)
         (`(,start ,end ,action)
          (let ((from (whisper-voice--word-start (aref words start)))
                (to (whisper-voice--word-end (aref words (1- end))))
@@ -723,6 +970,9 @@ Commands are shown as their names."
                 (cond ((stringp piece) piece)
                       ((whisper-voice--unsure-p piece)
                        (concat (whisper-voice--unsure-heard piece) " "))
+                      ((whisper-voice--call-p piece)
+                       (format "[%s: %s] " (whisper-voice--call-phrase piece)
+                               (whisper-voice--call-text piece)))
                       (t (format "[%s] " (whisper-voice--name piece)))))
               (whisper-voice--split text) "")))
 
@@ -754,6 +1004,10 @@ Use this, say the phrase and go on dictating.  Use it again directly after the
 phrase, within `whisper-voice-mark-seconds', to also mark where it ends.  All
 that is said between is then taken to be a phrase, and if it is only close to
 one, you are asked about it.  What is not a phrase is inserted as usual.
+
+For phrases that are followed by text, such as \"new footnote\", all until the
+second use is that text, or else the rest of the sentence.  With
+`whisper-live-preview', you then have `whisper-voice-mark-text-seconds'.
 
 With `whisper-live-preview', the preview shows what phrases insert.  Those in
 `whisper-voice-live-commands' run as soon as their end is marked, and others

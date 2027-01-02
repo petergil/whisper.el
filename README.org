@@ -194,6 +194,22 @@ Press it again directly after the phrase to also mark where that ends. You are t
 
 With =whisper-live-preview=, the preview shows what phrases insert, such as new lines, and the names of commands. Commands in dictated text run when that text is inserted: when recording stops, or earlier if the live preview splits the recording. Those in =whisper-voice-live-commands= instead run as soon as you mark their end, after inserting the text before them.
 
+Some phrases take the text after them. In Org, say for example "new footnote: this would be a nice feature", and the rest of the sentence becomes a footnote. To include more than one sentence, press the key before the phrase and again at the end. The phrases are "new footnote" in Org and Markdown, and "quote" and "comment", for blocks, in Org (in Swedish "ny fotnot", "citat" and "kommentar"). For your own, use a function with one argument, the text:
+
+#+begin_src elisp
+(defun my-new-task (text)
+  "Add a task with TEXT to a file."
+  (with-current-buffer (find-file-noselect "~/org/tasks.org")
+    (goto-char (point-max))
+    (unless (bolp) (insert "\n"))
+    (insert "* TODO " text "\n")))
+
+(with-eval-after-load 'whisper-voice
+  (push '("new task" :text my-new-task)
+        (alist-get "en" whisper-voice-commands nil nil #'equal)))
+#+end_src
+
+- =whisper-voice-mark-text-seconds=: How long after the first press that another one marks the end of a phrase with text (default =30=). This is when the phrase has been recognized by the live preview; otherwise it is =whisper-voice-mark-seconds=.
 - =whisper-voice-live-commands=: Commands that are safe to run at once like that (default =save-buffer= and =undo=).
 - =whisper-voice-mark-seconds=: How long after the first press that another one marks the end of the phrase, and not the start of a new one (default =5=).
 - =whisper-voice-commands=: The phrases for each language, and the command they run or the text they insert.
