@@ -12,6 +12,7 @@
 
 ;;; Code:
 
+(require 'auth-source)
 (require 'cl-lib)
 (require 'ert)
 (require 'whisper)
@@ -74,7 +75,72 @@ Return a list of the resulting text and the position of point."
 (ert-deftest whisper-test-openai-needs-key ()
   (whisper-test--with-env
     (let ((whisper-openai-api-key nil))
-      (should (string-search "API key not set" (whisper-test--error #'whisper-test--transcribe))))))
+      (should (string-search "No API key for api.openai.com"
+                             (whisper-test--error #'whisper-test--transcribe))))))
+
+(defmacro whisper-test--with-authinfo (content &rest body)
+  "Run BODY with no key set, and CONTENT in the file for `auth-sources'."
+  (declare (indent 1) (debug t))
+  `(whisper-test--with-env
+     (let* ((authinfo (make-temp-file "whisper-test-authinfo" nil nil ,content))
+            (auth-sources (list authinfo))
+            (whisper-openai-api-key nil))
+       (auth-source-forget-all-cached)
+       (unwind-protect (progn ,@body)
+         (auth-source-forget-all-cached)
+         (delete-file authinfo)))))
+
+(ert-deftest whisper-test-api-key ()
+  (whisper-test--with-authinfo "machine a.example login me password wrong
+machine a.example login apikey password key-a
+machine b.example login apikey port 443 password key-b
+machine c.example login me password wrong
+machine localhost login apikey password wrong\n"
+    (cl-flet ((key (url) (let ((whisper-openai-api-baseurl url)) (whisper--api-key))))
+      (should (equal (key "https://a.example/") "key-a"))
+      (should (equal (key "https://b.example/x") "key-b"))
+      ;; Not for something else on that host
+      (should (string-search "machine c.example login apikey"
+                             (whisper-test--error (lambda () (key "https://c.example")))))
+      (dolist (url '("http://localhost:13305/" "http://127.0.0.1:1/" "http://[::1]:1/"))
+        (should (equal (key url) "none")))
+      (should-error (key "https://localhost.example/") :type 'user-error)
+      ;; It can be added without restarting Emacs
+      (write-region "machine c.example login apikey password key-c\n" nil authinfo t 'silent)
+      (should (equal (key "https://c.example") "key-c"))
+      (let ((whisper-openai-api-key "set"))
+        (should (equal (key "https://a.example/") "set"))))))
+
+(ert-deftest whisper-test-api-key-once ()
+  ;; Looked up before recording, and not again
+  (whisper-test--with-authinfo "machine a.example login apikey password key-a\n"
+    (let ((whisper-openai-api-baseurl "https://a.example/")
+          (searches 0)
+          (recorded nil)
+          (search (symbol-function 'auth-source-search)))
+      (cl-letf (((symbol-function 'auth-source-search)
+                 (lambda (&rest args)
+                   (should-not recorded)
+                   (cl-incf searches)
+                   (apply search args)))
+                ((symbol-function 'whisper--record-audio) (lambda () (setq recorded t))))
+        (with-temp-buffer
+          (whisper-run)
+          (should recorded)
+          (dotimes (_ 2)
+            (should (member "Authorization: Bearer key-a" (nth 1 (whisper--request "x" nil)))))
+          (should (= searches 1))
+          ;; That was only for that recording
+          (setq recorded nil)
+          (let ((whisper-openai-api-baseurl "https://b.example/"))
+            (should-error (whisper-run) :type 'user-error)
+            (should-not recorded)
+            (should-not whisper--session))
+          ;; Other servers have none
+          (setq searches 0)
+          (let ((whisper-server-mode 'remote))
+            (whisper-run))
+          (should (= searches 0)))))))
 
 (ert-deftest whisper-test-remote ()
   (whisper-test--with-env

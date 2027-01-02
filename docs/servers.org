@@ -28,17 +28,23 @@ A server on your own computer, such as lemonade, is also used in this mode, see 
 To use OpenAI API compatible server mode:
 
 #+begin_src elisp
-(setq whisper-server-mode 'openai
-      whisper-openai-api-key (getenv "OPENAI_API_KEY"))
+(setq whisper-server-mode 'openai)
 #+end_src
+
+The API key is looked up with Emacs' =auth-source= library when you start recording. Add a line like this to =~/.authinfo.gpg=, with the host from =whisper-openai-api-baseurl=. The login has to be =apikey=:
+
+#+begin_example
+machine api.openai.com login apikey password YOUR-KEY
+#+end_example
+
+Or set =whisper-openai-api-key=, for example to =(getenv "OPENAI_API_KEY")=. Servers on your own computer do not need a key. If yours does, set it there, as it is not looked up for =localhost=.
 
 You don't necessarily have to use OpenAI service. Whisper is served by other providers like Groq. Or you could, for example use Mistral's open-weight model ([[https://mistral.ai/news/voxtral][Voxtral]]) from their platform:
 
 #+begin_src elisp
 (setq whisper-server-mode 'openai
       whisper-openai-model "voxtral-mini-latest"
-      whisper-openai-api-baseurl "https://api.mistral.ai/"
-      whisper-openai-api-key (getenv "MISTRAL_API_KEY"))
+      whisper-openai-api-baseurl "https://api.mistral.ai/")
 #+end_src
 
 ** whisper.cpp as a server
@@ -52,9 +58,9 @@ See [[file:whisper-cpp.org][Using whisper.cpp]].
    - =local=: Spawns a whisper.cpp local HTTP server and uses that over network
    - =remote=: In case you already have whisper.cpp HTTP server running in a remote machine
       - =whisper-server-baseurl=: Base URL for the whisper.cpp server (for both =local= or =remote= modes). Should be a full URL including protocol, host, and port (e.g. ~http://localhost:8642~ or ~https://whisper.example.com~)
-   - =openai=: Use OpenAI compatible transcription API, also of a server on your own computer (requires API key, but local servers often accept anything)
+   - =openai=: Use OpenAI compatible transcription API, also of a server on your own computer (requires an API key, except for those)
       - =whisper-openai-api-baseurl=: When using OpenAI server mode by default we use their API but you could use other services too (e.g. for Mistral set it to ~https://api.mistral.ai~)
-      - =whisper-openai-api-key=: API key for OpenAI compatible whisper API (required when using OpenAI server mode)
+      - =whisper-openai-api-key=: API key for OpenAI compatible whisper API. Default is =nil=, to look it up with =auth-source= as above
       - =whisper-openai-model=: When using OpenAI server mode we default to their best proprietary model ~gpt-4o-transcribe~ but you could use ~whisper-1~ or other service appropriate models like ~voxtral-mini-latest~ which is Mistral's open-weight model
 
 [[file:../README.org][Back to the README]]

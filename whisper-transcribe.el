@@ -213,8 +213,8 @@ model to use.  Use `whisper-transcribe-cancel' to cancel."
          (output (concat (file-name-sans-extension file) "." extension))
          (command (whisper-transcribe--arguments file format (not no-speakers)))
          (process-environment
-          (if (and (eq whisper-server-mode 'openai) whisper-openai-api-key)
-              (cons (concat "WHISPER_API_KEY=" whisper-openai-api-key) process-environment)
+          (if (eq whisper-server-mode 'openai)
+              (cons (concat "WHISPER_API_KEY=" (whisper--api-key)) process-environment)
             process-environment)))
     (when (equal output file)
       (user-error "This is not a recording"))

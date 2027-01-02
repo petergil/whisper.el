@@ -37,7 +37,9 @@
 ;;; Code:
 
 (require 'ansi-color)
+(require 'auth-source)
 (require 'cl-lib)
+(require 'url-parse)
 (require 'whisper-cpp)
 (require 'whisper-languages)
 (require 'whisper-live)
@@ -200,8 +202,13 @@ This is now only used when `whisper-server-baseurl' is nil."
 
 (defcustom whisper-openai-api-key nil
   "API key for OpenAI compatible transcription API.
-Required when using openai server mode."
-  :type '(choice (const nil) string)
+If nil, it is looked up with auth-source, by default in ~/.authinfo.gpg.  For
+the host in `whisper-openai-api-baseurl', the line there is for example:
+
+  machine api.openai.com login apikey password KEY
+
+Servers on this computer do not need one."
+  :type '(choice (const :tag "From auth-source" nil) string)
   :group 'whisper)
 
 (defcustom whisper-openai-model "gpt-4o-transcribe"
@@ -378,6 +385,7 @@ This hook will be run in the original buffer the text was just inserted."
   (end-marker (make-marker) :documentation "Where to insert text next.")
   (inserted nil :documentation "The last text inserted, or nil if there is none yet.")
   (started nil :documentation "When recording started, as from `float-time'.")
+  (api-key nil :documentation "Key from `whisper--api-key', if one is needed.")
   (marks nil :documentation "Times marked in the recording, for MARKS-FUNCTION.")
   (marks-function nil :documentation "Function to add properties for MARKS to text.
 It is called with the text, its segments from the server or nil, and the time
@@ -1032,6 +1040,28 @@ OPTIONS are for `make-process'."
                        (whisper--handle-transcription-output #'whisper--pre-process-json-output)))
                  (whisper--cleanup-transcription))))))
 
+(defun whisper--api-key ()
+  "Return the API key for `whisper-openai-api-baseurl'.
+During a recording, this is the one from when it started, to never ask for a
+passphrase in the middle of it."
+  (or whisper-openai-api-key
+      (and whisper--session (whisper--session-api-key whisper--session))
+      (let ((host (url-host (url-generic-parse-url whisper-openai-api-baseurl))))
+        (if (string-match-p (rx bos (or "localhost" (seq "127" (= 3 "." (+ digit))) "::1" "[::1]") eos)
+                            (or host ""))
+            ;; They usually accept anything
+            "none"
+          ;; With the login, as there can be other passwords for the same host
+          (let* ((search (list :host host :user "apikey" :require '(:secret) :max 1))
+                 (secret (plist-get (car (apply #'auth-source-search search)) :secret)))
+            (unless secret
+              ;; Or it would still not be found after adding it
+              (auth-source-forget search)
+              (user-error "No API key for %s.  Set `whisper-openai-api-key', or add \"%s\" to %s"
+                          host (format "machine %s login apikey password KEY" host)
+                          "one of your `auth-sources'"))
+            (if (functionp secret) (funcall secret) secret))))))
+
 (defun whisper--request (file timestamps)
   "Return the URL, headers and parameters of a request to transcribe FILE.
 If TIMESTAMPS is non-nil, ask for the times of segments and words."
@@ -1041,7 +1071,7 @@ If TIMESTAMPS is non-nil, ask for the times of segments and words."
                               (if whisper-translate
                                   "translations"
                                 "transcriptions"))
-            (list (concat "Authorization: Bearer " whisper-openai-api-key)
+            (list (concat "Authorization: Bearer " (whisper--api-key))
                   "Content-Type: multipart/form-data")
             `(,(concat "file=@" file)
               ,(concat "model=" whisper-openai-model)
@@ -1067,8 +1097,6 @@ If TIMESTAMPS is non-nil, ask for the times of segments and words."
 
 (defun whisper--transcribe-via-openai ()
   "Transcribe audio using OpenAI's Whisper API."
-  (unless whisper-openai-api-key
-    (error "OpenAI API key not set.  Please set whisper-openai-api-key"))
   (when (and whisper-translate (string= whisper-openai-model "gpt-4o-transcribe"))
     (error "\"gpt-4o-transcribe\" can't translate; please use \"whisper-1\" in `whisper-openai-model'"))
   (message "[-] Transcribing/Translating via OpenAI Whisper API")
@@ -1204,11 +1232,15 @@ still be changed while recording."
 	    (interrupt-process proc)))
      (t
       (run-hooks 'whisper-before-transcription-hook)
+      (setq whisper--session nil)
       (setq whisper--session (make-whisper--session
                               :buffer (current-buffer)
                               :settings (whisper--special-settings)
                               :text-function whisper-text-function
-                              :save whisper-save-recordings))
+                              :save whisper-save-recordings
+                              ;; Now, and not when all has been said
+                              :api-key (and (eq whisper-server-mode 'openai)
+                                            (whisper--api-key))))
       (when (and whisper-install-whispercpp
                  (not (memq whisper-server-mode '(openai remote))))
         (whisper--check-model-consistency))

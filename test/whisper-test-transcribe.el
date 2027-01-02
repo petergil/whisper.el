@@ -71,6 +71,16 @@
         (should (member "--no-speakers" lines))
         (should-not (member "--url" lines))))))
 
+(ert-deftest whisper-test-transcribe-key ()
+  (whisper-test--with-transcribe "echo \"$WHISPER_API_KEY\""
+    (let ((whisper-openai-api-key nil)
+          (whisper-openai-api-baseurl "http://localhost:1/"))
+      (whisper-transcribe-file recording "text")
+      (whisper-test--wait-transcribe)
+      (should (equal (whisper-test--contents (concat directory "a recording.txt")) "none\n"))
+      (let ((whisper-openai-api-baseurl "https://a.example/"))
+        (should-error (whisper-transcribe-file recording "srt") :type 'user-error)))))
+
 (ert-deftest whisper-test-transcribe-overwrite ()
   :tags '(:slow)
   (whisper-test--with-transcribe "sleep 0.2; echo new"

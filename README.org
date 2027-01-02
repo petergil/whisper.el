@@ -42,7 +42,6 @@ For example with lemonade:
   :config
   (setq whisper-server-mode 'openai
         whisper-openai-api-baseurl "http://localhost:13305/"
-        whisper-openai-api-key "lemonade"       ; any text, but it must be set
         whisper-openai-model "cohere-transcribe2-nano-FLM"
         whisper-language "en"
         whisper-live-preview t))

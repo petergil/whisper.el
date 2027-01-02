@@ -9,6 +9,7 @@
 
 ;;; Code:
 
+(require 'auth-source)
 (require 'cl-lib)
 (require 'ert)
 (require 'whisper)
@@ -29,6 +30,7 @@ The audio file is `whisper--temp-file', so whisper uses it without FFmpeg."
           (whisper-server-mode 'openai)
           (whisper-server-baseurl nil)
           (whisper-openai-api-key "secret")
+          (auth-sources nil)
           (whisper-openai-model "some-model")
           (whisper-language "en")
           (whisper-translate nil)
