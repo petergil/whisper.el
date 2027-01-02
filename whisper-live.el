@@ -30,7 +30,7 @@
 ;; From whisper.el, which cannot be required here as it requires this
 (declare-function whisper--add-prefix "whisper" (text))
 (declare-function whisper--call-with-session-settings "whisper" (function))
-(declare-function whisper--ensure-server "whisper" ())
+(declare-function whisper--ensure-server "whisper-cpp" ())
 (declare-function whisper--incremental "whisper" ())
 (declare-function whisper--insert-part "whisper" (text))
 (declare-function whisper--join "whisper" (before after))
