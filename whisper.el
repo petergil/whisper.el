@@ -357,7 +357,13 @@ This hook will be run in the original buffer the text was just inserted."
   (prefix nil :documentation "What to insert before the text, or nil if nothing remains.")
   (marker (make-marker) :documentation "Where recording was started.")
   (end-marker (make-marker) :documentation "Where to insert text next.")
-  (inserted nil :documentation "The last text inserted, or nil if there is none yet."))
+  (inserted nil :documentation "The last text inserted, or nil if there is none yet.")
+  (started nil :documentation "When recording started, as from `float-time'.")
+  (marks nil :documentation "Times marked in the recording, for MARKS-FUNCTION.")
+  (marks-function nil :documentation "Function to add properties for MARKS to text.
+It is called with the text, its segments from the server or nil, and the time
+where it starts.  If the text is to be split, it is also called with a cons of
+the position and time of that, and returns nil if it must not be split there."))
 
 (defvar whisper--session nil
   "The `whisper--session' of the current recording, or nil if there is none.")
@@ -453,8 +459,8 @@ This hook will be run in the original buffer the text was just inserted."
         (list "-t" (number-to-string whisper-recording-timeout)))
     "-ac" "1"
     "-ar" "16000"
-    ;; To not get the audio only once per second
-    ,@(when whisper-live-preview '("-flush_packets" "1"))
+    ;; For the size of the file to tell how much has been recorded so far
+    "-flush_packets" "1"
     "-y" ,output-file))
 
 (defun whisper-command (input-file)
@@ -741,6 +747,7 @@ OLD-TIME is `whisper--modification-time' from before it was started."
   (if (string-equal whisper--ffmpeg-input-file whisper--temp-file)
       (whisper--transcribe-audio)
     (let ((old-time (whisper--modification-time)))
+      (setf (whisper--session-started whisper--session) (float-time))
       (setq whisper--recording-process
             (make-process
              :name "whisper-recording"
@@ -824,6 +831,10 @@ Signal an error with the server's message if there is no transcribed text."
                 (t (truncate-string-to-width (string-trim (buffer-string)) 500 nil nil t))))))
     (erase-buffer)
     (let ((segments (gethash "segments" response)))
+      (when-let* ((function (and whisper--session
+                                 (whisper--session-marks-function whisper--session))))
+        (funcall function text (and (vectorp segments) segments)
+                 (if whisper--live (whisper--live-seconds whisper--live) 0)))
       (insert (if (vectorp segments)
                   (whisper--add-timestamps
                    text segments (if whisper--live (whisper--live-seconds whisper--live) 0))
@@ -1100,6 +1111,11 @@ If TIMESTAMPS is non-nil, ask for the times of segments and words."
                 (concat "translate=" (if whisper-translate "true" "false"))
                 (concat "language=" whisper-language)))))
 
+(defun whisper--timestamps-p ()
+  "Return non-nil if the times of words are needed for the current recording."
+  (or whisper-segment-timestamps
+      (and whisper--session (whisper--session-marks whisper--session))))
+
 (defun whisper--transcribe-via-openai ()
   "Transcribe audio using OpenAI's Whisper API."
   (unless whisper-openai-api-key
@@ -1110,7 +1126,7 @@ If TIMESTAMPS is non-nil, ask for the times of segments and words."
   (whisper--setup-mode-line :show 'transcribing)
   (setq whisper--transcribing-process
         (apply #'whisper--process-curl-request
-               (whisper--request whisper--temp-file whisper-segment-timestamps))))
+               (whisper--request whisper--temp-file (whisper--timestamps-p)))))
 
 (defun whisper--transcribe-via-local-server (&optional skip-start)
   "Transcribe audio using a whisper.cpp server.
@@ -1122,7 +1138,7 @@ When SKIP-START is non-nil, do not attempt to start a local server."
     (whisper--ensure-server))
   (setq whisper--transcribing-process
         (apply #'whisper--process-curl-request
-               (whisper--request whisper--temp-file whisper-segment-timestamps))))
+               (whisper--request whisper--temp-file (whisper--timestamps-p)))))
 
 (defun whisper--command-error-message (exit-code)
   "Return the last messages of the command that failed with EXIT-CODE."
@@ -1373,6 +1389,14 @@ escapes me right now, to get let bindings work like synchronous code."
 (defun whisper-recording-p ()
   "Predicate function to check if whisper is currently recording."
   (process-live-p whisper--recording-process))
+
+(defun whisper--recorded-seconds ()
+  "Return the length of the recording so far."
+  ;; The file is the previous recording until FFmpeg opens it.  The size of its
+  ;; header does not matter.
+  (min (/ (or (file-attribute-size (file-attributes whisper--temp-file)) 0)
+          (float whisper--bytes-per-second))
+       (- (float-time) (whisper--session-started whisper--session))))
 
 (defun whisper-transcribing-p ()
   "Predicate function to check if whisper is currently transcribing."

@@ -474,11 +474,12 @@ sleep 0.2; echo hello"))))
           (whisper-recording-timeout 300))
       (should (equal (whisper--record-command "out.wav")
                      '("ffmpeg" "-loglevel" "error" "-f" "pulse" "-i" "default" "-t" "300"
-                       "-ac" "1" "-ar" "16000" "-y" "out.wav")))
+                       "-ac" "1" "-ar" "16000" "-flush_packets" "1" "-y" "out.wav")))
       ;; Files are not cut off
       (let ((whisper--ffmpeg-input-file "in.mp3"))
         (should (equal (whisper--record-command "out.wav")
-                       '("ffmpeg" "-loglevel" "error" "-i" "in.mp3" "-ac" "1" "-ar" "16000" "-y" "out.wav"))))
+                       '("ffmpeg" "-loglevel" "error" "-i" "in.mp3" "-ac" "1" "-ar" "16000"
+                         "-flush_packets" "1" "-y" "out.wav"))))
       (let ((whisper--ffmpeg-input-device nil))
         (should (string-search "ffmpeg-input-device"
                                (whisper-test--error
@@ -1405,6 +1406,245 @@ Return a list of the resulting text and the requests, first first."
   (pcase-dolist (`(,_ . ,phrases) (default-value 'whisper-voice-commands))
     (pcase-dolist (`(,_ . ,action) phrases)
       (should (or (stringp action) (commandp action))))))
+
+(defun whisper-test--marked (text segments marks &optional split)
+  "Return the pieces of TEXT with MARKS in it, or nil if it must not be split.
+SEGMENTS are as for `whisper-test--segments', and SPLIT is where to split."
+  (setq whisper--session (make-whisper--session :marks (reverse marks)))
+  (let ((text (copy-sequence text)))
+    (when (whisper-voice--find-marked text (apply #'whisper-test--segments segments) 10 split)
+      (mapcar (lambda (piece)
+                (if (whisper-voice--unsure-p piece)
+                    (list (whisper-voice--unsure-heard piece)
+                          (car (whisper-voice--unsure-phrase piece)))
+                  piece))
+              (whisper-voice--split text)))))
+
+(ert-deftest whisper-test-voice-find-marked ()
+  (whisper-test--with-voice ""
+    (let ((text "I do it. Do it. Do that now.")
+          (segments '((("I" 0 0.2) (" do" 0.2 0.4) (" it." 0.4 0.8))
+                      ((" Do" 1.5 1.7) (" it." 1.7 2.0))
+                      ((" Do" 3.0 3.2) (" that" 3.2 3.5) (" now." 3.5 4.0)))))
+      (pcase-dolist
+          (`(,marks . ,pieces)
+           '((((11.2)) "I do it. " whisper-test--command "Do that now.")
+             (((11.2 . 12.5)) "I do it. " whisper-test--command "Do that now.")
+             ;; Too early times, which still overlap
+             (((11.6 . 12.5)) "I do it. " whisper-test--command "Do that now.")
+             ;; Not the first thing after the mark
+             (((12.5)) "I do it. Do it. Do that now.")
+             (((9.9)) "I do it. Do it. Do that now.")
+             (((20)) "I do it. Do it. Do that now.")
+             ;; Said after the end
+             (((11.0 . 11.3)) "I do it. Do it. Do that now.")
+             ;; Each mark is for a phrase of its own
+             (((11.2) (11.3)) "I do it. " whisper-test--command "Do that now.")
+             (((10.15) (11.2)) "I " whisper-test--command whisper-test--command "Do that now.")))
+        (should (equal (cons marks (whisper-test--marked text segments marks))
+                       (cons marks pieces)))
+        (should-not (whisper--session-marks whisper--session))))
+    (should (equal (whisper-test--marked
+                    "Do it do it" '((("Do" 1 1.2) (" it" 1.2 1.5) (" do" 1.6 1.8) (" it" 1.8 2)))
+                    '((10.9) (11.25)))
+                   '(whisper-test--command whisper-test--command)))
+    ;; Only asks when the end is marked
+    (let ((segments '((("One." 0 1)) ((" Do" 2 2.2) (" at." 2.2 2.5)) ((" Two." 4 5)))))
+      (should (equal (whisper-test--marked "One. Do at. Two." segments '((11.5 . 13)))
+                     '("One. " ("Do at." "do it") "Two.")))
+      (should (equal (whisper-test--marked "One. Do at. Two." segments '((11.5)))
+                     '("One. Do at. Two."))))
+    ;; Not when it is only a part of what was said
+    (should (equal (whisper-test--marked
+                    "a b c do it" '((("a" 0 1) (" b" 1 2) (" c" 2 3) (" do" 3 4) (" it" 4 5)))
+                    '((9.9 . 15.1)))
+                   '("a b c do it")))
+    ;; The longest phrase, and parts of words
+    (should (equal (whisper-test--marked
+                    "One do it now" '((("One" 0 1) (" d" 2 2.1) ("o" 2.1 2.2) (" it" 2.2 2.4)
+                                       (" now" 2.4 3)))
+                    '((11.5)))
+                   '("One NOW")))
+    ;; Text that replaces space, and times only for segments
+    (let* ((segment (aref (whisper-test--segments '(("One. New line. Two." 0 6))) 0))
+           (text (copy-sequence "One. New line. Two.")))
+      (remhash "words" segment)
+      (setq whisper--session (make-whisper--session :marks (list (cons 1.3 nil))))
+      (should (whisper-voice--find-marked text (vector segment) 0))
+      (should (equal (whisper-voice--split text) '("One.\nTwo.")))
+      ;; As when a hook cleans up space
+      (should (equal (whisper-voice--split
+                      (concat (substring text 0 8) " " (substring text 9)))
+                     '("One.\nTwo."))))
+    ;; Together with a trigger word
+    (should (equal (whisper-test--marked
+                    "Computer, do it. Do it. A"
+                    '((("Computer," 0 1) (" do" 1 1.5) (" it." 1.5 2) (" Do" 3 3.5) (" it." 3.5 4)
+                       (" A" 5 6)))
+                    '((10.9) (12.5)))
+                   '(whisper-test--command whisper-test--command "A")))
+    (let (message)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (&rest args) (setq message (apply #'format args)))))
+        (should (equal (whisper-test--marked "Do it." nil '((10))) '("Do it.")))
+        (should (string-search "did not say when" message))))))
+
+(ert-deftest whisper-test-voice-marked-split ()
+  (whisper-test--with-voice ""
+    (let ((text "One. Do it. Two. Three.")
+          (segments '((("One." 0 1)) ((" Do" 2 2.5) (" it." 2.5 3)) ((" Two." 4 5))
+                      ((" Three." 6 7)))))
+      (cl-flet ((try (marks split)
+                  (list (and (whisper-test--marked text segments marks split) t)
+                        (whisper--session-marks whisper--session))))
+        ;; After the phrase, before it, and in it
+        (should (equal (try '((11.5 . 13.2)) '(11 . 3.5)) '(t nil)))
+        (should (equal (try '((11.2)) '(4 . 1.5)) '(t ((11.2)))))
+        (should (equal (try '((11.5)) '(7 . 2.5)) '(nil ((11.5)))))
+        ;; No phrase, but there could still be one
+        (should (equal (try '((13.5)) '(11 . 3.7)) '(t ((13.5)))))
+        (should (equal (try '((15.5)) '(16 . 5.5)) '(t ((15.5)))))
+        (should (equal (try '((13.5)) '(16 . 5.5)) '(t nil)))
+        ;; The end may still be marked
+        (cl-letf (((symbol-function 'whisper-voice--open-mark) #'always))
+          (should (equal (try '((11.5)) '(11 . 3.5)) '(nil ((11.5))))))))))
+
+(ert-deftest whisper-test-voice-unsure ()
+  (dolist (answer '(t nil quit))
+    (whisper-test--with-voice ""
+      (let ((unsure (make-whisper-voice--unsure :heard "Nu line." :phrase '("new line" . "\n")))
+            question)
+        (cl-letf (((symbol-function 'y-or-n-p)
+                   (lambda (prompt)
+                     (setq question prompt)
+                     (if (eq answer 'quit) (signal 'quit nil) answer))))
+          (whisper-voice--perform (list "One. " unsure "Two.") (point-marker)))
+        (should (equal question "Heard \"Nu line.\".  Did you mean \"new line\" (insert \"\\n\")? "))
+        (should (equal (buffer-string) (if (eq answer t) "One.\nTwo." "One. Nu line. Two.")))
+        ;; In another buffer
+        (erase-buffer)
+        (let ((marker (point-marker)))
+          (set-window-buffer nil (get-buffer-create "*scratch*"))
+          (whisper-voice--perform (list "One. " unsure "Two.") marker))
+        (should (equal (buffer-string) "One. Nu line. Two."))))))
+
+(ert-deftest whisper-test-voice-mark ()
+  :tags '(:slow)
+  (pcase-dolist (`(,function ,live ,expected)
+                 ;; Trigger words only matter with the function for them
+                 '((nil nil "[One. Computer, do it. NOW Two.]")
+                   (nil t "[One. Computer, do it. NOW Two.]")
+                   (whisper-voice-dictated nil "[One. NOW Two.]")))
+    (whisper-test--with-voice ""
+      (let* ((whisper-server-mode 'openai)
+             (whisper-text-function function)
+             (seconds 0)
+             (response (concat "{\"text\":\"One. Computer, do it. Do it now. Two.\",\"segments\":["
+                               "{\"text\":\"One. Computer, do it.\",\"start\":0,\"end\":1},"
+                               "{\"text\":\" Do it now.\",\"start\":2,\"end\":3},"
+                               "{\"text\":\" Two.\",\"start\":4,\"end\":5}]}"))
+             (result
+              (cl-letf* ((start (symbol-function 'whisper--live-start))
+                         ((symbol-function 'whisper--live-start)
+                          (lambda (time) (when live (funcall start time))))
+                         ((symbol-function 'whisper--recorded-seconds) (lambda () seconds)))
+                (whisper-test--live
+                 (whisper-test--audio '(5 1)) (list response)
+                 (lambda ()
+                   (set-window-buffer nil (current-buffer))
+                   (while (not (whisper--modification-time)) (accept-process-output nil 0.02))
+                   (setq seconds 1.5)
+                   (whisper-voice-mark)
+                   (should (memq whisper-voice--indicator global-mode-string))
+                   (should (string-search "[Command]" (eval (cadr whisper-voice--indicator) t)))
+                   (setq seconds 3.5)
+                   (whisper-voice-mark)
+                   (should-not (memq whisper-voice--indicator global-mode-string))
+                   (should-not (eval (cadr whisper-voice--indicator) t))
+                   (should (equal (whisper--session-marks whisper--session) '((1.5 . 3.5))))
+                   (should (< (- (float-time) 60) (whisper--session-started whisper--session)
+                              (float-time)))
+                   (sleep-for 0.1))))))
+        (should (equal (car result) expected))
+        (should (whisper-test--field-p "response_format" "verbose_json"
+                                       (car (last (cadr result)))))))))
+
+(ert-deftest whisper-test-voice-mark-live ()
+  :tags '(:slow)
+  (whisper-test--with-voice ""
+    (let* ((whisper-server-mode 'openai)
+           (whisper-live-preview-split 5)
+           (whisper-return-cursor 'end)
+           (start (symbol-function 'whisper--live-start)))
+      (cl-letf (((symbol-function 'whisper--live-start)
+                 (lambda (time)
+                   (setf (whisper--session-marks whisper--session) (list (list 0.1))
+                         (whisper--session-marks-function whisper--session)
+                         #'whisper-voice--find-marked
+                         (whisper--session-text-function whisper--session)
+                         #'whisper-voice--dictated-marks)
+                   (funcall start time)))
+                ((symbol-function 'whisper-voice--open-mark) #'ignore))
+        (should
+         (equal (car (whisper-test--live
+                      (whisper-test--audio '(3 100) '(0.2 0) '(3 101))
+                      (list (whisper-test--split-response "Do it now." "Two.")
+                            "{\"text\":\" Two.\"}")
+                      (lambda ()
+                        (set-window-buffer nil (current-buffer))
+                        (whisper-test--wait-preview " Two.")
+                        ;; During recording
+                        (should (equal (buffer-string) "[NOW]"))
+                        (should-not (whisper--session-marks whisper--session)))))
+                "[NOW Two.]"))))))
+
+(ert-deftest whisper-test-voice-mark-states ()
+  (whisper-test--with-voice ""
+    (let ((seconds 1) (recording t) ran)
+      (cl-letf (((symbol-function 'whisper--recorded-seconds) (lambda () seconds))
+                ((symbol-function 'whisper-recording-p) (lambda () recording))
+                ((symbol-function 'whisper-voice-run) (lambda () (setq ran t))))
+        (cl-flet ((start (function)
+                    (setq whisper--session (make-whisper--session :text-function function)
+                          ran nil)
+                    (set-marker (whisper--session-end-marker whisper--session) (point))))
+          (start nil)
+          (should-error (whisper-voice-mark) :type 'user-error)
+          (setq whisper-server-mode 'openai)
+          ;; After a while, it is the start of another
+          (dolist (time '(1 6.1 11.1 12))
+            (setq seconds time)
+            (whisper-voice-mark))
+          (should (equal (whisper--session-marks whisper--session) '((12) (6.1 . 11.1) (1))))
+          (should (eq (whisper--session-text-function whisper--session)
+                      #'whisper-voice--dictated-marks))
+          (should-not ran)
+          ;; Functions that do not know about marks
+          (start #'insert)
+          (should-error (whisper-voice-mark) :type 'user-error)
+          ;; Not inserted at point
+          (start nil)
+          (set-marker (whisper--session-end-marker whisper--session) nil)
+          (should-error (whisper-voice-mark) :type 'user-error)
+          (start #'whisper-voice--command-spoken)
+          (whisper-voice-mark)
+          (should ran)
+          (start nil)
+          (setq recording nil)
+          (whisper-voice-mark)
+          (should ran)
+          (should-not (whisper--session-marks whisper--session)))))))
+
+(ert-deftest whisper-test-recorded-seconds ()
+  (whisper-test--with-env
+    (let ((whisper--session (make-whisper--session :started (- (float-time) 100))))
+      (whisper--write-audio (whisper-test--audio '(2 1)) whisper--temp-file)
+      (should (< 1.99 (whisper--recorded-seconds) 2.01))
+      ;; The previous recording
+      (setf (whisper--session-started whisper--session) (float-time))
+      (should (< (whisper--recorded-seconds) 0.5))
+      (delete-file whisper--temp-file)
+      (should (<= (whisper--recorded-seconds) 0)))))
 
 ;;;; Mode line
 

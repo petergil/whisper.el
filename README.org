@@ -117,6 +117,17 @@ Few other variables for customising workflow:
 
 While dictating, say a trigger word before the phrase: "Dear Anna. Computer, new paragraph. Thank you for the letter." Other text is inserted as usual.
 
+Instead of saying a trigger word, you can press a key before the phrase:
+
+#+begin_src elisp
+(global-set-key (kbd "C-c w c") #'whisper-voice-mark)
+#+end_src
+
+Press it again directly after the phrase to also mark where that ends. You are then asked if what was heard is only close to a phrase; otherwise it is inserted as text, like all else that is not a phrase. Pause a little when pressing the key. This needs a server and model that give times for words or segments. When you are not dictating, the command is the same as =whisper-voice-run=.
+
+Commands in dictated text run when that text is inserted: when recording stops, or earlier if =whisper-live-preview= splits the recording.
+
+- =whisper-voice-mark-seconds=: How long after the first press that another one marks the end of the phrase, and not the start of a new one (default =5=).
 - =whisper-voice-commands=: The phrases for each language, and the command they run or the text they insert.
 - =whisper-voice-triggers=: The trigger word for each language, by default "computer" in English and "dator" in Swedish.
 - =whisper-voice-confirm-commands=: Commands to always ask about first.

@@ -40,6 +40,7 @@
 (declare-function whisper--session-buffer "whisper" (session) t)
 (declare-function whisper--session-end-marker "whisper" (session) t)
 (declare-function whisper--session-inserted "whisper" (session) t)
+(declare-function whisper--session-marks-function "whisper" (session) t)
 (declare-function whisper--start-curl "whisper" (arguments headers &rest options))
 (declare-function whisper-recording-p "whisper" ())
 (defvar whisper--ffmpeg-input-file)
@@ -158,16 +159,20 @@ Times from the server are not exact, and could be in the middle of a word."
                         best-level level)))
     (+ (* (or best 0) frame) (/ frame 2))))
 
+(defun whisper--timed-units (segments)
+  "Return a list of the words in SEGMENTS, or segments if they have no words."
+  (cl-loop for segment across (or segments [])
+           for words = (gethash "words" segment)
+           append (if (and (vectorp words) (> (length words) 0))
+                      (append words nil)
+                    (list segment))))
+
 (defun whisper--find-split (text segments seconds)
   "Find the last sentence in TEXT that has certainly ended.
 SEGMENTS are from the server's response, for SECONDS of audio.  Return the
 position in TEXT after the sentence and the time between it and the next, or
 nil if there is none."
-  (let ((units (cl-loop for segment across segments
-                        for words = (gethash "words" segment)
-                        append (if (and (vectorp words) (> (length words) 0))
-                                   (append words nil)
-                                 (list segment))))
+  (let ((units (whisper--timed-units segments))
         (case-fold-search nil)
         (position 0)
         best)
@@ -306,6 +311,9 @@ If AUDIO, which it is for, is non-nil, split it if possible."
     (when (and split (functionp incremental)
                (not (funcall incremental (substring text 0 (car split)))))
       (setq split nil))
+    (when-let* ((function (and split (whisper--session-marks-function whisper--session))))
+      (unless (funcall function text segments (whisper--live-seconds live) split)
+        (setq split nil)))
     ;; Errors are otherwise ignored, as the recording is not affected
     (if (not (stringp text))
         (when (and audio (hash-table-p response))
