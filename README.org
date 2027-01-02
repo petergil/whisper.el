@@ -194,7 +194,22 @@ Press it again directly after the phrase to also mark where that ends. You are t
 
 With =whisper-live-preview=, the preview shows what phrases insert, such as new lines, and the names of commands. Commands in dictated text run when that text is inserted: when recording stops, or earlier if the live preview splits the recording. Those in =whisper-voice-live-commands= instead run as soon as you mark their end, after inserting the text before them.
 
-Some phrases take the text after them. In Org, say for example "new footnote: this would be a nice feature", and the rest of the sentence becomes a footnote. To include more than one sentence, press the key before the phrase and again at the end. The phrases are "new footnote" in Org and Markdown, and "quote" and "comment", for blocks, in Org (in Swedish "ny fotnot", "citat" and "kommentar"). For your own, use a function with one argument, the text:
+Some phrases take the text after them. In Org, say for example "new footnote: this would be a nice feature", and the rest of the sentence becomes a footnote. To include more than one sentence, press the key before the phrase and again at the end. The phrases are:
+
+| English                | Swedish      | Org                     | Markdown   |
+|------------------------+--------------+-------------------------+------------|
+| new footnote           | ny fotnot    | =[fn:1]=                | =[^1]=     |
+| bold                   | fetstil      | =*bold*=                | =**bold**= |
+| italic                 | kursiv       | =/italic/=              | =*italic*= |
+| inline code            | kod          | =~code~=                | ~`code`~   |
+| underline / underlined | understruken | =_underlined_=          |            |
+| verbatim               | ordagrant    | ~=verbatim=~            |            |
+| quote                  | citat        | =#+begin_quote= block   |            |
+| comment                | kommentar    | =#+begin_comment= block |            |
+
+To format only some words of a sentence, mark both the start and the end with the key.
+
+For phrases of your own, use a function with one argument, the text:
 
 #+begin_src elisp
 (defun my-new-task (text)

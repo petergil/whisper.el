@@ -1518,6 +1518,7 @@ Return a list of the resulting text and the requests, first first."
 
 (defvar org-blank-before-new-entry)
 (defvar org-footnote-section)
+(declare-function org-element-context "org-element" (&optional element))
 
 (define-derived-mode whisper-test-parent-mode text-mode "Parent")
 (define-derived-mode whisper-test-child-mode whisper-test-parent-mode "Child")
@@ -1754,8 +1755,9 @@ Four computer new subsection Five computer new subsection Six computer new secti
         (should (equal (try '(1.5)) '("One. " ("a b." "Note, a b.") "C d e. F g.")))
         (should (equal (try '(1.5 . 9.5)) '("One. " ("a b. C d e." "Note, a b. C d e.") "F g.")))
         ;; Times that are a little wrong
-        (dolist (end '(8.2 10.7))
+        (dolist (end '(9.5 10.7))
           (should (equal (car (nth 1 (try (cons 1.5 end)))) "a b. C d e.")))
+        (should (equal (try '(1.5 . 3.9)) '("One. " ("a" "Note, a") "b. C d e. F g.")))
         (should (equal (try '(1.5 . 2.9)) '("One. " ("" "Note,") "a b. C d e. F g.")))
         ;; Not split in the text
         (should-not (try '(1.5 . 9.5) '(15 . 5.5)))
@@ -1858,6 +1860,54 @@ BEFORE is there first.  \"|\" in it, and in the value, is where point is."
                  "One.\n#+begin_quote\na b.\n#+end_quote\n#+begin_quote\nc\n#+end_quote\n|"))
   (should (equal (whisper-test--after-call 'org-mode "|" #'whisper-voice-org-comment "* a")
                  "#+begin_comment\n,* a\n#+end_comment\n|")))
+
+(ert-deftest whisper-test-voice-org-emphasis ()
+  (require 'org)
+  (pcase-dolist (`(,phrase ,swedish ,marker ,type)
+                 '(("bold" "fetstil" "*" bold) ("italic" "kursiv" "/" italic)
+                   ("underline" "understruken" "_" underline)
+                   ("underlined" "understruken" "_" underline)
+                   ("verbatim" "ordagrant" "=" verbatim) ("inline code" "kod" "~" code)))
+    (dolist (whisper-language '("en" "sv"))
+      (whisper-test--with-voice ""
+        (let ((whisper-voice-mode-commands (default-toplevel-value 'whisper-voice-mode-commands)))
+          (org-mode)
+          (setq whisper--session (make-whisper--session :buffer (current-buffer)))
+          (set-marker (whisper--session-end-marker whisper--session) (point))
+          (whisper-voice-dictated
+           (if (equal whisper-language "sv") (format "A b. Dator, %s: c d. E f." swedish)
+             (format "A b. Computer, %s: c d. E f." phrase)))
+          (sit-for 0.02)
+          (should (equal (buffer-string) (format "A b. %sc d%s. E f." marker marker)))
+          ;; Org sees it the same way
+          (goto-char 7)
+          (should (eq (car (org-element-context)) type))))))
+  (dolist (case '(("a" . "*a* ") ("a b?!" . "*a b*?! ") ("..." . "... ") ("3.5" . "*3.5* ")))
+    (with-temp-buffer
+      (whisper-voice-org-bold (car case))
+      (should (equal (buffer-string) (cdr case)))))
+  ;; This is not a command
+  (whisper-test--with-voice ""
+    (let ((whisper-voice-mode-commands (default-toplevel-value 'whisper-voice-mode-commands)))
+      (org-mode)
+      (should (equal (whisper-voice--split "The computer code is good.")
+                     '("The computer code is good."))))))
+
+(ert-deftest whisper-test-voice-markdown-emphasis ()
+  (pcase-dolist (`(,phrase ,swedish ,marker)
+                 '(("bold" "fetstil" "**") ("italic" "kursiv" "*") ("inline code" "kod" "`")))
+    (dolist (mode '(markdown-mode markdown-ts-mode))
+      (dolist (whisper-language '("en" "sv"))
+        (whisper-test--with-voice ""
+          (let ((whisper-voice-mode-commands (default-toplevel-value 'whisper-voice-mode-commands)))
+            (setq major-mode mode)
+            (setq whisper--session (make-whisper--session :buffer (current-buffer)))
+            (set-marker (whisper--session-end-marker whisper--session) (point))
+            (whisper-voice-dictated
+             (if (equal whisper-language "sv") (format "A b. Dator, %s: c d. E f." swedish)
+               (format "A b. Computer, %s: c d. E f." phrase)))
+            (sit-for 0.02)
+            (should (equal (buffer-string) (format "A b. %sc d%s. E f." marker marker)))))))))
 
 (ert-deftest whisper-test-voice-markdown-footnote ()
   (should (equal (whisper-test--after-call

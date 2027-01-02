@@ -84,36 +84,60 @@ in phrases do not matter."
       ("new item" . "\n- ")
       ("new footnote" :text whisper-voice-org-footnote)
       ("quote" :text whisper-voice-org-quote)
-      ("comment" :text whisper-voice-org-comment))
+      ("comment" :text whisper-voice-org-comment)
+      ("bold" :text whisper-voice-org-bold)
+      ("italic" :text whisper-voice-org-italic)
+      ("underline" :text whisper-voice-org-underline)
+      ("underlined" :text whisper-voice-org-underline)
+      ("verbatim" :text whisper-voice-org-verbatim)
+      ;; Not only "code", as "computer code" is not a command
+      ("inline code" :text whisper-voice-org-code))
      ("sv"
       ("nytt avsnitt" . whisper-voice-org-section)
       ("nytt underavsnitt" . whisper-voice-org-subsection)
       ("ny punkt" . "\n- ")
       ("ny fotnot" :text whisper-voice-org-footnote)
       ("citat" :text whisper-voice-org-quote)
-      ("kommentar" :text whisper-voice-org-comment)))
+      ("kommentar" :text whisper-voice-org-comment)
+      ("fetstil" :text whisper-voice-org-bold)
+      ("kursiv" :text whisper-voice-org-italic)
+      ("understruken" :text whisper-voice-org-underline)
+      ("ordagrant" :text whisper-voice-org-verbatim)
+      ("kod" :text whisper-voice-org-code)))
     (markdown-mode
      ("en"
       ("new section" . "\n\n## ")
       ("new subsection" . "\n\n### ")
       ("new item" . "\n- ")
-      ("new footnote" :text whisper-voice-markdown-footnote))
+      ("new footnote" :text whisper-voice-markdown-footnote)
+      ("bold" :text whisper-voice-markdown-bold)
+      ("italic" :text whisper-voice-markdown-italic)
+      ("inline code" :text whisper-voice-markdown-code))
      ("sv"
       ("nytt avsnitt" . "\n\n## ")
       ("nytt underavsnitt" . "\n\n### ")
       ("ny punkt" . "\n- ")
-      ("ny fotnot" :text whisper-voice-markdown-footnote)))
+      ("ny fotnot" :text whisper-voice-markdown-footnote)
+      ("fetstil" :text whisper-voice-markdown-bold)
+      ("kursiv" :text whisper-voice-markdown-italic)
+      ("kod" :text whisper-voice-markdown-code)))
     (markdown-ts-mode
      ("en"
       ("new section" . "\n\n## ")
       ("new subsection" . "\n\n### ")
       ("new item" . "\n- ")
-      ("new footnote" :text whisper-voice-markdown-footnote))
+      ("new footnote" :text whisper-voice-markdown-footnote)
+      ("bold" :text whisper-voice-markdown-bold)
+      ("italic" :text whisper-voice-markdown-italic)
+      ("inline code" :text whisper-voice-markdown-code))
      ("sv"
       ("nytt avsnitt" . "\n\n## ")
       ("nytt underavsnitt" . "\n\n### ")
       ("ny punkt" . "\n- ")
-      ("ny fotnot" :text whisper-voice-markdown-footnote))))
+      ("ny fotnot" :text whisper-voice-markdown-footnote)
+      ("fetstil" :text whisper-voice-markdown-bold)
+      ("kursiv" :text whisper-voice-markdown-italic)
+      ("kod" :text whisper-voice-markdown-code))))
   "Phrases to say in some major modes, for each language, and what they do.
 For each mode, this is as `whisper-voice-commands', which still applies for
 other phrases.  Modes that are derived from a mode have its phrases too, but
@@ -315,6 +339,18 @@ Otherwise insert what was heard, as it is what was said."
   "Non-nil if BUFFER is the one in the selected window."
   (eq buffer (window-buffer (selected-window))))
 
+;;;; Commands for formatting
+
+(defun whisper-voice--emphasize (marker text)
+  "Insert TEXT between MARKERs, and a space.
+Punctuation at the end of it is not between them."
+  (string-match "[[:space:].,;:!?…]*\\'" text)
+  (let ((end (match-beginning 0)))
+    (insert (if (= end 0)
+                text
+              (concat marker (substring text 0 end) marker (substring text end)))
+            " ")))
+
 ;;;; Commands for Org
 
 (defvar whisper-voice--start nil
@@ -376,6 +412,26 @@ Otherwise a heading after a subsection would be one too."
           (if (string-match-p "\\`\\(?:\\*+ \\|#\\+\\)" text) "," "")
           text "\n#+end_" type "\n"))
 
+(defun whisper-voice-org-bold (text)
+  "Insert TEXT as bold in Org."
+  (whisper-voice--emphasize "*" text))
+
+(defun whisper-voice-org-italic (text)
+  "Insert TEXT as italic in Org."
+  (whisper-voice--emphasize "/" text))
+
+(defun whisper-voice-org-underline (text)
+  "Insert TEXT as underlined in Org."
+  (whisper-voice--emphasize "_" text))
+
+(defun whisper-voice-org-verbatim (text)
+  "Insert TEXT as verbatim in Org."
+  (whisper-voice--emphasize "=" text))
+
+(defun whisper-voice-org-code (text)
+  "Insert TEXT as code in Org."
+  (whisper-voice--emphasize "~" text))
+
 (defun whisper-voice-org-quote (text)
   "Insert an Org quote block with TEXT."
   (whisper-voice--org-block "quote" text))
@@ -385,6 +441,18 @@ Otherwise a heading after a subsection would be one too."
   (whisper-voice--org-block "comment" text))
 
 ;;;; Commands for Markdown
+
+(defun whisper-voice-markdown-bold (text)
+  "Insert TEXT as bold in Markdown."
+  (whisper-voice--emphasize "**" text))
+
+(defun whisper-voice-markdown-italic (text)
+  "Insert TEXT as italic in Markdown."
+  (whisper-voice--emphasize "*" text))
+
+(defun whisper-voice-markdown-code (text)
+  "Insert TEXT as code in Markdown."
+  (whisper-voice--emphasize "`" text))
 
 (defun whisper-voice-markdown-footnote (text)
   "Insert a Markdown footnote with TEXT, and stay after the reference to it."
@@ -799,9 +867,9 @@ WORDS are those in TEXT, and FIRST is the index after the phrase."
            (end (if last (1+ last) first)))
       (if (not last)
           first
-        ;; Times are not always exact, and more often too early, so prefer the end
-        ;; of a sentence close to it
-        (or (cl-loop for n in (list end (1- end) (1+ end) (- end 2) (+ end 2))
+        ;; Some models give too early times, so that words said after the mark
+        ;; seem to be before it.  So prefer the end of a sentence just before.
+        (or (cl-loop for n in (list end (1- end) (- end 2))
                      when (and (< first n) (<= n (length words))
                                (string-match-p "\\`[.!?…。！？]"
                                                (substring text (whisper-voice--word-end
