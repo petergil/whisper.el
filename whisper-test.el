@@ -2006,7 +2006,7 @@ BEFORE is there first.  \"|\" in it, and in the value, is where point is."
             (should (equal (buffer-string) (format "A b. %sc d%s. E f." marker marker)))))))))
 
 (ert-deftest whisper-test-voice-markdown-separate ()
-  ;; As the README says to add phrases
+  ;; As docs/voice-commands.org says to add phrases
   (dolist (mode '(markdown-mode markdown-ts-mode))
     (let ((whisper-voice-mode-commands
            (eval (car (get 'whisper-voice-mode-commands 'standard-value)) t)))

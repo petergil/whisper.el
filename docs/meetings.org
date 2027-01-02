@@ -1,0 +1,27 @@
+#+STARTUP: showeverything
+
+* Transcribing meetings and making subtitles
+
+=scripts/whisper_meeting.py= transcribes a recording and shows who said what:
+
+#+begin_src sh
+uv run --script scripts/whisper_meeting.py meeting.mp3 --names Anna,Bo > meeting.txt
+#+end_src
+
+The text comes from an OpenAI compatible server that can give the times of words, by default [[https://lemonade-server.ai][lemonade]] on =localhost:13305=. Choose the =--model= and =--language= to use. The model matters for who gets which words: with lemonade, =cohere-transcribe2-nano-FLM= gives good times for words, and =whisper-v3-turbo-FLM= (the default) for sentences, while those of =Whisper-Large-v3-Turbo= are often half a second off. Who speaks when comes from [[https://github.com/moonshine-ai/moonshine][Moonshine Voice]], which runs in the script itself. [[https://docs.astral.sh/uv/][uv]] installs that when needed; without it, install the Python package =moonshine-voice= yourself. The first run also downloads a small model.
+
+With =--format srt= or =--format vtt=, it makes subtitles instead. Their times are best with a model that gives times for words; otherwise they are estimated within each sentence.
+
+With =--no-speakers=, it does not find out who speaks, for example for subtitles of a video with one person.
+
+To do this from Emacs, use =M-x whisper-transcribe-file= from =whisper-transcribe.el=. It asks for a file and a format, runs the script in the background, and saves the result next to the recording. With a prefix argument, it does not find out who speaks. =M-x whisper-transcribe-cancel= cancels.
+
+#+begin_src elisp
+(autoload 'whisper-transcribe-file "whisper-transcribe" nil t)
+#+end_src
+
+It uses =whisper-language=, but its own setting for which model to use for each language, =whisper-transcribe-models=. More arguments for the script can be set in =whisper-transcribe-arguments=.
+
+=--names= are in the order people first speak. If different people are taken for one, try a lower =--threshold=, and if one person is taken for several, a higher one. Expect some mistakes, mostly in short remarks and when people talk at the same time.
+
+[[file:../README.org][Back to the README]]

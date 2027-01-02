@@ -1,0 +1,60 @@
+#+STARTUP: showeverything
+
+* Using a server
+
+With a server, the model stays loaded, and you can use the live preview. It can be on your own computer, such as [[https://lemonade-server.ai][lemonade]], or a cloud service.
+
+** Models that say when words were said
+:PROPERTIES:
+:CUSTOM_ID: times
+:END:
+
+[[file:dictation.org][Splitting long recordings and paragraphs from pauses]], [[file:voice-commands.org][voice commands marked by key]], and [[file:meetings.org][meetings and subtitles]] depend on the model saying when words or sentences were said, in =verbose_json= responses. Of those tried with lemonade:
+
+| Model                         | Times                                                         | Good for                                   |
+|-------------------------------+---------------------------------------------------------------+--------------------------------------------|
+| =cohere-transcribe2-nano-FLM= | of words, within a few hundredths of a second in a small test | everything here, in the languages it knows |
+| =Whisper-Large-v3-Turbo=      | of words, up to a second too early, and no pauses             | other languages, but not paragraphs        |
+| =whisper-v3-turbo-FLM=        | only of one or more sentences, and no pauses                  | other languages, but not paragraphs        |
+
+** OpenAI compatible servers
+
+When =whisper-server-mode= is set to =openai=, whisper.el will use OpenAI's official Whisper API (or another compatible provider). Benefits: no local model or CPU requirements, access to better models (though often proprietary) with lower error rates, potentially faster transcription etc.
+
+A server on your own computer, such as lemonade, is also used in this mode, see the example in the [[file:../README.org][README]]. That has no charges or privacy issues.
+
+_Note_: For other services, you need to bring your API key (which will incur charges). Non-local services also have privacy issues.
+
+To use OpenAI API compatible server mode:
+
+#+begin_src elisp
+(setq whisper-server-mode 'openai
+      whisper-openai-api-key (getenv "OPENAI_API_KEY"))
+#+end_src
+
+You don't necessarily have to use OpenAI service. Whisper is served by other providers like Groq. Or you could, for example use Mistral's open-weight model ([[https://mistral.ai/news/voxtral][Voxtral]]) from their platform:
+
+#+begin_src elisp
+(setq whisper-server-mode 'openai
+      whisper-openai-model "voxtral-mini-latest"
+      whisper-openai-api-baseurl "https://api.mistral.ai/"
+      whisper-openai-api-key (getenv "MISTRAL_API_KEY"))
+#+end_src
+
+** whisper.cpp as a server
+
+See [[file:whisper-cpp.org][Using whisper.cpp]].
+
+** Settings
+
+- =whisper-server-mode=: Choose between different transcription modes:
+   - =nil= (default): Use whisper.cpp directly
+   - =local=: Spawns a whisper.cpp local HTTP server and uses that over network
+   - =remote=: In case you already have whisper.cpp HTTP server running in a remote machine
+      - =whisper-server-baseurl=: Base URL for the whisper.cpp server (for both =local= or =remote= modes). Should be a full URL including protocol, host, and port (e.g. ~http://localhost:8642~ or ~https://whisper.example.com~)
+   - =openai=: Use OpenAI compatible transcription API, also of a server on your own computer (requires API key, but local servers often accept anything)
+      - =whisper-openai-api-baseurl=: When using OpenAI server mode by default we use their API but you could use other services too (e.g. for Mistral set it to ~https://api.mistral.ai~)
+      - =whisper-openai-api-key=: API key for OpenAI compatible whisper API (required when using OpenAI server mode)
+      - =whisper-openai-model=: When using OpenAI server mode we default to their best proprietary model ~gpt-4o-transcribe~ but you could use ~whisper-1~ or other service appropriate models like ~voxtral-mini-latest~ which is Mistral's open-weight model
+
+[[file:../README.org][Back to the README]]

@@ -1,0 +1,59 @@
+#+STARTUP: showeverything
+
+* Dictation
+
+** Live preview
+:PROPERTIES:
+:CUSTOM_ID: live-preview
+:END:
+
+With =whisper-live-preview= set to =t=, the text is shown while you speak. It is made by transcribing what you have said so far again and again, so it keeps the server busy, and costs more with a service that you pay for.
+
+- =whisper-live-preview-interval=: Least number of seconds between updates (default =1=).
+- =whisper-live-preview-split=: After this number of seconds (default =25=), the text up to the last finished sentence is inserted, and only the rest is transcribed from then on. This keeps long recordings fast. It needs a model that supports =verbose_json= responses. Set it to =nil= to always transcribe the whole recording when you stop.
+
+** Paragraphs from pauses
+:PROPERTIES:
+:CUSTOM_ID: paragraphs-from-pauses
+:END:
+
+Set =whisper-paragraph-pause= to the number of seconds of pause that start a new paragraph, for example =2.5= (default =nil=, for never):
+
+#+begin_src elisp
+(setq whisper-paragraph-pause 2.5)
+#+end_src
+
+This is only after the end of a sentence, and not if it ends with a word like "and". A pause to think also counts, so use a higher number if you get paragraphs that you do not want. It has no effect with models that do not report pauses, see [[file:servers.org][Using a server]]. It is never done in terminals and EXWM windows, where a new line could run what has been said.
+
+** Settings for one recording
+:PROPERTIES:
+:CUSTOM_ID: settings-for-one-recording
+:END:
+
+To use other settings for just one recording, bind them around =whisper-run= in a command of your own. Here, one key is for English and another for Swedish, with different models:
+
+#+begin_src elisp
+(defun my-whisper-english ()
+  (interactive)
+  (let ((whisper-language "en")
+        (whisper-openai-model "cohere-transcribe2-nano-FLM"))
+    (whisper-run)))
+
+(defun my-whisper-swedish ()
+  (interactive)
+  (let ((whisper-language "sv")
+        (whisper-openai-model "Whisper-Large-v3-Turbo"))
+    (whisper-run)))
+#+end_src
+
+Settings that are local to a buffer, for example the language, are also used for recordings started there.
+
+** Keeping recordings
+
+With =whisper-save-recordings= set to =t=, each recording is kept as =<timestamp>.wav= next to the file of the current buffer, and the text starts with =<timestamp>: =. The time is when recording started, in the format =whisper-save-recordings-format=. This has no effect in buffers without a file, for =whisper-file=, or for =whisper-voice-run=. Recordings are about 2 MB per minute, and are not removed if you remove the text.
+
+** If something goes wrong
+
+If the text cannot be inserted, for example because the buffer has been closed, it is kept in the buffer =*whisper-rescued*=. The last recording is also still there until you start another, and =whisper-replay= plays it.
+
+[[file:../README.org][Back to the README]]

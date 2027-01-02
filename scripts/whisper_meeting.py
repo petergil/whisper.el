@@ -79,7 +79,7 @@ def find_speakers(samples, threshold):
     try:
         from moonshine_voice import download, errors, moonshine_api, transcriber
     except ImportError:
-        sys.exit("This needs the Python package moonshine-voice, see the README")
+        sys.exit("This needs the Python package moonshine-voice, see docs/meetings.org")
     # Its text is not used, so the smallest model will do
     path, arch = download.get_model_for_language("en", moonshine_api.ModelArch.TINY_STREAMING)
     engine = transcriber.Transcriber(

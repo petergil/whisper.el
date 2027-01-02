@@ -1,0 +1,108 @@
+#+STARTUP: showeverything
+
+* Voice commands
+
+=whisper-voice.el= lets you run commands by saying phrases:
+
+#+begin_src elisp
+(require 'whisper-voice)
+(global-set-key (kbd "C-c w c") #'whisper-voice-run)
+
+;; Optional: also do so while dictating
+(setq whisper-text-function #'whisper-voice-dictated)
+#+end_src
+
+=whisper-voice-run= records only a phrase, like "save buffer". If what was heard is close to one of the phrases but not the same, it asks first.
+
+** While dictating
+
+While dictating, say a trigger word before the phrase: "Dear Anna. Computer, new paragraph. Thank you for the letter." Other text is inserted as usual.
+
+Instead of saying a trigger word, you can press a key before the phrase:
+
+#+begin_src elisp
+(global-set-key (kbd "C-c w c") #'whisper-voice-mark)
+#+end_src
+
+Press it again directly after the phrase to also mark where that ends. You are then asked if what was heard is only close to a phrase; otherwise it is inserted as text, like all else that is not a phrase. Pause a little when pressing the key. This needs a server and model that give times for words or segments. When you are not dictating, the command is the same as =whisper-voice-run=.
+
+With =whisper-live-preview=, the preview shows what phrases insert, such as new lines, and the names of commands. Commands in dictated text run when that text is inserted: when recording stops, or earlier if the live preview splits the recording. Those in =whisper-voice-live-commands= instead run as soon as you mark their end, after inserting the text before them.
+
+** Phrases
+
+These can be used everywhere:
+
+| English       | Swedish        | Does                   |
+|---------------+----------------+------------------------|
+| new line      | ny rad         | starts a new line      |
+| new paragraph | nytt stycke    | starts a new paragraph |
+| save buffer   | spara filen    | runs =save-buffer=     |
+| other window  | andra fönstret | runs =other-window=    |
+| undo          | ångra          | runs =undo=            |
+
+And these in Org and Markdown:
+
+| English        | Swedish           | Org                                                      | Markdown |
+|----------------+-------------------+----------------------------------------------------------+----------|
+| new section    | nytt avsnitt      | heading of the same level as where you started dictating | =##=     |
+| new subsection | nytt underavsnitt | heading one level below that                             | =###=    |
+| new item       | ny punkt          | =-=                                                      | =-=      |
+
+*** Phrases with text
+:PROPERTIES:
+:CUSTOM_ID: phrases-with-text
+:END:
+
+Some phrases take the text after them. In Org, say for example "new footnote: this would be a nice feature", and the rest of the sentence becomes a footnote. To include more than one sentence, press the key before the phrase and again at the end. The phrases are:
+
+| English                | Swedish      | Org                     | Markdown   |
+|------------------------+--------------+-------------------------+------------|
+| new footnote           | ny fotnot    | =[fn:1]=                | =[^1]=     |
+| bold                   | fetstil      | =*bold*=                | =**bold**= |
+| italic                 | kursiv       | =/italic/=              | =*italic*= |
+| inline code            | kod          | =~code~=                | ~`code`~   |
+| underline / underlined | understruken | =_underlined_=          |            |
+| verbatim               | ordagrant    | ~=verbatim=~            |            |
+| quote                  | citat        | =#+begin_quote= block   |            |
+| comment                | kommentar    | =#+begin_comment= block |            |
+
+To format only some words of a sentence, mark both the start and the end with the key.
+
+** Phrases of your own
+
+A phrase can insert some text, or run the command that you give instead of the text. For example, to add one for Org:
+
+#+begin_src elisp
+(with-eval-after-load 'whisper-voice
+  (push '("new checkbox" . "\n- [ ] ")
+        (alist-get "en" (alist-get 'org-mode whisper-voice-mode-commands) nil nil #'equal)))
+#+end_src
+
+For a phrase that takes text, use a function with one argument, the text:
+
+#+begin_src elisp
+(defun my-new-task (text)
+  "Add a task with TEXT to a file."
+  (with-current-buffer (find-file-noselect "~/org/tasks.org")
+    (goto-char (point-max))
+    (unless (bolp) (insert "\n"))
+    (insert "* TODO " text "\n")))
+
+(with-eval-after-load 'whisper-voice
+  (push '("new task" :text my-new-task)
+        (alist-get "en" whisper-voice-commands nil nil #'equal)))
+#+end_src
+
+Phrases in =whisper-voice-commands=, as here, can be used in all modes.
+
+** Settings
+
+- =whisper-voice-commands=: The phrases for each language, and the command they run or the text they insert.
+- =whisper-voice-mode-commands=: Phrases for some major modes, which take precedence over those above.
+- =whisper-voice-triggers=: The trigger word for each language, by default "computer" in English and "dator" in Swedish.
+- =whisper-voice-confirm-commands=: Commands to always ask about first.
+- =whisper-voice-live-commands=: Commands that are safe to run as soon as you mark their end (default =save-buffer= and =undo=).
+- =whisper-voice-mark-seconds=: How long after the first press that another one marks the end of the phrase, and not the start of a new one (default =5=).
+- =whisper-voice-mark-text-seconds=: How long after the first press that another one marks the end of a phrase with text (default =30=). This is when the phrase has been recognized by the live preview; otherwise it is =whisper-voice-mark-seconds=.
+
+[[file:../README.org][Back to the README]]

@@ -1,0 +1,70 @@
+#+STARTUP: showeverything
+
+* Settings
+
+Settings for only some uses are described with those: [[file:dictation.org][dictation]], [[file:voice-commands.org][voice commands]], [[file:meetings.org][meetings]], [[file:servers.org][servers]] and [[file:whisper-cpp.org][whisper.cpp]].
+
+** Language
+
+- =whisper-language=: Specify your spoken language; default is =en=. For all possible short-codes (ISO 639-1): [[https://github.com/ggerganov/whisper.cpp/blob/aa6adda26e1ee9843dddb013890e3312bee52cfe/whisper.cpp#L31][see here]]. You can also set it to =auto= to allow whisper.cpp to infer the language from first 30 seconds of audio. Note that you can set this interactively with =whisper-select-language= function too.
+- =whisper-translate=: Default =nil= means transcription output language is same as spoken language. Setting it to =t= translates it to English first.
+
+** Where the text goes
+
+- =whisper-insert-text-at-point=: By default whisper.el inserts the transcribed text at the point where =whisper-run= or =whisper-file= was invoked. But if you set this to =nil=, the text will be displayed in a separate buffer instead
+   - If you don't want to display the buffer at all and want to take control of your your own workflow through functions in =whisper-after-transcription-hook=, then also set =whisper-display-transcription-buffer= to =nil=.
+   - By default these temporary output buffers are differentiated by timestamp; you have to take care of cleanup once you are done. If you want to keep reusing the same buffer, do:
+     #+begin_src elisp
+(setq whisper-transcription-buffer-name-function #'whisper--simple-transcription-buffer-name)
+     #+end_src
+- =whisper-return-cursor=: When whisper.el inserts transcribed text at the point where =whisper-run= was invoked, where we put the cursor depends on this variable. It can have the following values:
+   - ='start= (default): Puts cursor at the start of the inserted text (so exactly where =whisper-run= was invoked)
+   - ='end=: Puts cursor at the end of the inserted text
+   - =nil=: Don't move the cursor at all. Useful when you have drifted away after calling =whisper-run= and don't want to lose your current position
+- =whisper-segment-timestamps=: Whether to ask the server for the time of each segment of the text (default =nil=). The inserted text then has the text properties =whisper-start= and =whisper-end=, in seconds, for use in your own code. Only for the server modes, and not supported by all models.
+
+** Recording
+
+- =whisper-recording-timeout=: Default is =300= seconds. We do not want to start recording and then forget. The intermediate temporary file is stored in uncompressed =wav= format (roughly 2mb per minute but can vary), they can grow and fill disk even if ~/tmp/~ is used for it by default.
+- =whisper-show-progress-in-mode-line=: By default, the mode line shows when whisper.el is recording or transcribing, with the progress if whisper.cpp is used directly. Click on it to stop recording, or to cancel transcribing. =M-x whisper-stop= does the same.
+
+Additionally, depending on your input device and system you may need to modify these variables to get recording to work:
+
+- =whisper--ffmpeg-input-format=: This is what you would pass to the =-f= flag of FFmpeg to input to record audio. Default is =pulse= on Linux, =avfoundation= on OSX and =dshow= on Windows.
+- =whisper--ffmpeg-input-device=: This is what you would pass to the =-i= flag of FFmpeg to record audio. If you are using pulseaudio or pipewire-pulse in linux, then the default is =default= source, otherwise this will likely need to be set. For MacOS users, the wiki contains a recipe that lets you set this interactively: [[https://github.com/natrys/whisper.el/wiki/MacOS-Configuration#what-should-be-the-value-of-whisper--ffmpeg-input-device][see here]].
+
+*** Recording quality
+
+Pulseaudio and PipeWire users who haven't further configured their =default= source may find that results are better when at least =echocancel= filter is enabled, by loading relevant module. Then you could either set that as the default source (using e.g. =pactl=) or just use that source's name in =whisper--ffmpeg-input-device=. Otherwise, the following programs/plugins could be used to improve quality of audio recording in general:
+
+- [[https://github.com/wwmm/easyeffects][Easy Effects]]
+- [[https://github.com/werman/noise-suppression-for-voice][RNNoise Plugin]]
+- [[https://github.com/noisetorch/NoiseTorch][NoiseTorch]]
+- [[https://github.com/Rikorose/DeepFilterNet][DeepFilterNet]] (see also [[https://github.com/Rikorose/DeepFilterNet/blob/main/ladspa/README.md][PipeWire integration]])
+
+** Hooks
+
+There are a few hooks provided for registering user defined actions:
+
+- =whisper-before-transcription-hook=: Functions here are run before anything else. Helpful to ensure suitable condition to run whisper (e.g. check if buffer is read-only).
+- =whisper-after-transcription-hook=: If you want to do some text formatting or transformation on the whisper output, add a function here. Each function would run in a temporary buffer containing transcription output, with point set to beginning of the buffer. For example, the default command output is one big line of text. If you want to do something like adding a paragraph break every N sentences (or see [[file:dictation.org][Paragraphs from pauses]]), you could do:
+  #+begin_src elisp
+(defun whisper--break-sentences (n)
+  "Put a paragraph break every N sentences."
+  (catch 'return
+    (while t
+      (dotimes (_ n)
+        (forward-sentence 1)
+        (when (eobp) (throw 'return nil)))
+      (insert "\n\n")
+      (when (= (char-after) ?\ )
+        (delete-horizontal-space)))))
+
+(add-hook 'whisper-after-transcription-hook
+          (lambda ()
+            (whisper--break-sentences 5))) ;; add a paragraph break every 5 sentences
+  #+end_src
+- =whisper-text-function=: Not a hook, but a function to call with the text instead of inserting it. The value when recording starts is used, so your own command can bind it around =whisper-run= to do something else with just that recording.
+- =whisper-after-insert-hook=: These functions are run after transcription is completed and the text has been inserted into the original buffer.
+
+[[file:../README.org][Back to the README]]
