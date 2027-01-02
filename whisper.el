@@ -41,6 +41,7 @@
 (require 'url-parse)
 (require 'whisper-languages)
 (require 'whisper-live)
+(require 'whisper-segments)
 
 ;; Defined further down, or in other packages
 (defvar whisper--install-path)
@@ -812,59 +813,6 @@ OLD-TIME is `whisper--modification-time' from before it was started."
         (with-current-buffer error-buffer
           (error "Failed to start whisper server: %s"
                  (buffer-substring-no-properties (point-min) (point-max))))))))
-
-(defun whisper--add-timestamps (text segments offset &optional last)
-  "Add the times in SEGMENTS, from a server's response, to TEXT as properties.
-OFFSET is added to them, after limiting them to LAST if that is non-nil.
-Segments that are not found in TEXT are ignored."
-  (pcase-dolist (`(,segment ,start ,end) (whisper--locate-units text segments))
-    (when start
-      (add-text-properties start end
-                           (cl-loop for (property key) in '((whisper-start "start")
-                                                            (whisper-end "end"))
-                                    for time = (gethash key segment)
-                                    when (numberp time)
-                                    append (list property
-                                                 (+ offset (if last (min last time) time))))
-                           text)))
-  text)
-
-(defconst whisper--unfinished-regexp
-  (rx word-start (or "and" "or" "but" "then" "because" "och" "eller" "men" "sedan" "att")
-      (+ (any ".!?…")) eos)
-  "Regexp for the end of what is not a sentence, although a model may think so.")
-
-(defun whisper--find-paragraphs (text segments offset)
-  "Add the property `whisper-paragraph' where paragraphs in TEXT end.
-It is on the last character before pauses of `whisper-paragraph-pause' in
-SEGMENTS, from a server's response, which start at OFFSET."
-  (when (and whisper-paragraph-pause
-             (not (and whisper--session
-                       (buffer-live-p (whisper--session-buffer whisper--session))
-                       (whisper--terminal-p (whisper--session-buffer whisper--session)))))
-    (let ((marks (and whisper--session
-                      (flatten-tree (whisper--session-marks whisper--session))))
-          (case-fold-search t))
-      (pcase-dolist (`(,position ,end ,next-start) (whisper--sentence-ends text segments))
-        (when (and (>= (- next-start end) whisper-paragraph-pause)
-                   (not (string-match-p whisper--unfinished-regexp (substring text 0 position)))
-                   ;; That pause was for something else
-                   (not (cl-some (lambda (mark) (<= end (- mark offset) next-start)) marks)))
-          (put-text-property (1- position) position 'whisper-paragraph t text))))))
-
-(defun whisper--break-paragraphs (text)
-  "Return TEXT with empty lines where `whisper--find-paragraphs' found them."
-  (let ((position 0)
-        (parts nil)
-        end)
-    (while (setq end (text-property-any position (length text) 'whisper-paragraph t text))
-      (push (substring text position (1+ end)) parts)
-      (push "\n\n" parts)
-      (setq position (string-match "[^[:space:]]\\|\\'" text (1+ end))))
-    (push (substring text position) parts)
-    (let ((text (apply #'concat (nreverse parts))))
-      (remove-text-properties 0 (length text) '(whisper-paragraph nil) text)
-      text)))
 
 (defun whisper--pre-process-json-output ()
   "Parse JSON output in current buffer and replace it in-place with text.

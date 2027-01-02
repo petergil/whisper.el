@@ -25,14 +25,12 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'whisper-segments)
 
 ;; From whisper.el, which cannot be required here as it requires this
 (declare-function whisper--add-prefix "whisper" (text))
-(declare-function whisper--add-timestamps "whisper" (text segments offset &optional last))
-(declare-function whisper--break-paragraphs "whisper" (text))
 (declare-function whisper--call-with-session-settings "whisper" (function))
 (declare-function whisper--ensure-server "whisper" ())
-(declare-function whisper--find-paragraphs "whisper" (text segments offset))
 (declare-function whisper--incremental "whisper" ())
 (declare-function whisper--insert-part "whisper" (text))
 (declare-function whisper--join "whisper" (before after))
@@ -191,69 +189,6 @@ Times from the server are not exact, and could be in the middle of a word."
                   (setq best n
                         best-level level)))
     (+ (* (or best 0) frame) (/ frame 2))))
-
-(defun whisper--timed-units (segments)
-  "Return a list of the words in SEGMENTS, or segments if they have no words."
-  (cl-loop for segment across (or segments [])
-           for words = (gethash "words" segment)
-           append (if (and (vectorp words) (> (length words) 0))
-                      (append words nil)
-                    (list segment))))
-
-(defun whisper--locate-units (text units)
-  "Find UNITS, words or segments from a server's response, in TEXT.
-Return a list with (UNIT START END) for each, where the last two are positions
-in TEXT, or nil if it is not there."
-  (let ((case-fold-search nil)
-        (position 0)
-        (skipped 0))
-    (mapcar (lambda (unit)
-              (let* ((part (string-trim (or (gethash "word" unit) (gethash "text" unit) "")))
-                     (start (and (not (string-empty-p part))
-                                 (string-match (regexp-quote part) text position))))
-                ;; Not much later than after those that were not found, as that
-                ;; would be another place with the same word
-                (if (and start (< (- start position skipped) 20))
-                    (progn
-                      (setq position (+ start (length part))
-                            skipped 0)
-                      (list unit start position))
-                  (cl-incf skipped (1+ (length part)))
-                  (list unit nil nil))))
-            units)))
-
-(defun whisper--sentence-ends (text segments)
-  "Return where there are sentences with another after them in TEXT.
-SEGMENTS are from the server's response.  The value is a list of the position
-after each sentence, the time when it ended and the time when the next started."
-  (let ((case-fold-search nil))
-    (cl-loop
-     for ((unit _ position) (next)) on (whisper--locate-units
-                                        text (whisper--timed-units segments))
-     when (and position next
-               (string-match-p "[.!?…。！？][]\"'”’»)]*\\'" (substring text 0 position))
-               (string-match "[[:space:]]*\\([^[:space:]]\\)" text position)
-               (or (> (match-beginning 1) position)
-                   (string-match-p "[。！？]\\'" (substring text 0 position)))
-               ;; Lower case is after an abbreviation
-               (let ((char (aref text (match-beginning 1))))
-                 (= char (upcase char)))
-               (numberp (gethash "end" unit))
-               (numberp (gethash "start" next)))
-     collect (list position (gethash "end" unit) (gethash "start" next)))))
-
-(defun whisper--find-split (text segments seconds)
-  "Find the last sentence in TEXT that has certainly ended.
-SEGMENTS are from the server's response, for SECONDS of audio.  Return the
-position in TEXT after the sentence and the time between it and the next, or
-nil if there is none."
-  (let (best)
-    (pcase-dolist (`(,position ,end ,next-start) (whisper--sentence-ends text segments))
-      (let ((middle (/ (+ end next-start) 2.0)))
-        ;; The last words may still change when more is said
-        (when (< 1 middle (- seconds 2))
-          (setq best (cons position middle)))))
-    best))
 
 ;;;; Preview
 
