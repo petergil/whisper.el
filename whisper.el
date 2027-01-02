@@ -1,11 +1,12 @@
-;;; whisper.el --- Speech-to-Text interface using OpenAI's whisper model -*- lexical-binding: t; -*-
+;;; whisper.el --- Dictation and transcription -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2022 Imran Khan.
 
 ;; Author: Imran Khan <imran@khan.ovh>
-;; URL: https://github.com/natrys/whisper.el
-;; Version: 0.4.9
-;; Package-Requires: ((emacs "27.1"))
+;; Maintainer: Peter Gille
+;; URL: https://github.com/petergil/whisper.el
+;; Version: 0.5.0
+;; Package-Requires: ((emacs "28.1"))
 
 ;; This file is NOT part of GNU Emacs.
 
@@ -24,9 +25,14 @@
 
 ;;; Commentary:
 ;;
-;; Speech-to-Text interface for Emacs using OpenAI's whisper model
-;; Uses the awesome C/C++ port that runs on CPU.
+;; Dictation and transcription for Emacs, with a live preview, voice commands
+;; (whisper-voice.el) and transcription of meetings (whisper-transcribe.el).
+;;
+;; Speech is recognised by a server with an OpenAI compatible API, which can run
+;; on your own computer, or by whisper.cpp, which can be installed automatically.
 ;; See: https://github.com/ggerganov/whisper.cpp
+;;
+;; This is a fork of https://github.com/natrys/whisper.el by Imran Khan.
 ;;
 ;;; Code:
 
@@ -43,7 +49,7 @@
 ;;; User facing options
 
 (defgroup whisper ()
-  "Speech-to-text interface using OpenAI's whisper model."
+  "Dictation and transcription."
   :group 'external)
 
 (defcustom whisper-enable-speed-up nil
