@@ -2,15 +2,71 @@
 
 ** whisper.el
 
-Speech-to-Text interface for Emacs using OpenAI's [[https://github.com/openai/whisper][whisper speech recognition model]]. For inference, it uses the C/C++ port [[https://github.com/ggerganov/whisper.cpp][whisper.cpp]] that can run on consumer grade CPU without requiring a high end GPU.
+Dictation and transcription for Emacs. Speak, and the text is inserted where the cursor is, with a live preview while you talk.
 
-You can capture audio with your input device (microphone) or choose a media file on disk, and have the transcribed text inserted into your Emacs buffer, optionally after translating to English from your local language. This runs offline without having to use non-free cloud services (though quality varies depending on the [[https://github.com/openai/whisper#available-models-and-languages][language]]).
+Speech is recognised by a server with an OpenAI compatible API, such as [[https://lemonade-server.ai][lemonade]] running on your own computer, or by [[https://github.com/ggerganov/whisper.cpp][whisper.cpp]], which the package can install by itself. With either, nothing you say has to leave your computer. Cloud services like that of OpenAI work too.
+
+This is a fork of [[https://github.com/natrys/whisper.el][natrys/whisper.el]] by Imran Khan, see [[*Differences from the original][what is different]].
+
+- *Dictation* with a [[*Live preview][live preview]], where finished sentences are inserted as you go. Recordings are split between sentences, so long ones stay fast.
+- [[*Voice commands][*Voice commands*]], on their own or in the middle of dictation: say a trigger word, or press a key, and then for example "new paragraph" or "save buffer".
+- [[*Paragraphs from pauses][*New paragraphs*]] where you pause.
+- [[*Settings for one recording][*A model for each language*]], or other settings for just some recordings.
+- [[*Transcribing meetings][*Transcription of files*]], including who said what in meetings, and subtitles.
+- *Translation* to English.
+
+*** What needs a server
+
+|                                               | whisper.cpp directly | =local= or =remote= server | =openai= API      |
+|-----------------------------------------------+----------------------+----------------------------+-------------------|
+| Dictation, files, translation, trigger words  | yes                  | yes                        | yes               |
+| Live preview                                  | no                   | yes                        | yes               |
+| Splitting, paragraphs, commands marked by key | no                   | if it gives times          | if it gives times |
+| Meetings and subtitles                        | no                   | no                         | if it gives times |
+
+The last two depend on the model saying when words or sentences were said, in =verbose_json= responses. Of those tried with lemonade:
+
+| Model                         | Times                                                         | Good for                                   |
+|-------------------------------+---------------------------------------------------------------+--------------------------------------------|
+| =cohere-transcribe2-nano-FLM= | of words, within a few hundredths of a second in a small test | everything here, in the languages it knows |
+| =Whisper-Large-v3-Turbo=      | of words, up to a second too early, and no pauses             | other languages, but not paragraphs        |
+| =whisper-v3-turbo-FLM=        | only of one or more sentences, and no pauses                  | other languages, but not paragraphs        |
 
 *** Install and Usage
 
-Aside from Git, a C++ compiler and CMake (to build whisper.cpp), the system needs to have =FFmpeg= for recording audio.
+You need Emacs 28.1 or later and =FFmpeg=, for recording audio. To use a server you also need =curl=, and to use whisper.cpp instead, Git, a C++ compiler and CMake to build it.
 
-You can install =whisper.el= by cloning this repo somewhere, and then use it like:
+With Emacs 30 or later, you can install the package like this:
+
+#+begin_src elisp
+(use-package whisper
+  :vc (:url "https://github.com/petergil/whisper.el" :branch "master"))
+#+end_src
+
+Otherwise clone this repository somewhere, and use =:load-path "path/to/whisper.el"= instead of =:vc=.
+
+**** With a local server
+
+For example with lemonade:
+
+#+begin_src elisp
+(use-package whisper
+  :load-path "path/to/whisper.el"
+  :bind ("C-c w w" . whisper-run)
+  :config
+  (setq whisper-server-mode 'openai
+        whisper-openai-api-baseurl "http://localhost:13305/"
+        whisper-openai-api-key "lemonade"       ; any text, but it must be set
+        whisper-openai-model "cohere-transcribe2-nano-FLM"
+        whisper-language "en"
+        whisper-live-preview t))
+#+end_src
+
+See [[*Server Modes][Server Modes]] for other servers.
+
+**** With whisper.cpp
+
+This is the default, and works without a server:
 
 #+begin_src elisp
 (use-package whisper
@@ -21,16 +77,11 @@ You can install =whisper.el= by cloning this repo somewhere, and then use it lik
           whisper-model "base"
           whisper-language "en"
           whisper-translate nil
-          whisper-cursor-return 'start
+          whisper-return-cursor 'start
           whisper-use-threads (/ (num-processors) 2)))
 #+end_src
 
-Or from Emacs 29.1 onwards you can install a package directly from vc source:
-
-#+begin_src elisp
-(use-package whisper
-  :vc (:url "https://github.com/natrys/whisper.el" :branch "master"))
-#+end_src
+**** Commands
 
 The entry points of this package are these two functions:
 
@@ -39,7 +90,9 @@ The entry points of this package are these two functions:
 
 Invoking =whisper-run= with a prefix argument (C-u) has the same effect as =whisper-file=.
 
-Both of these functions will automatically compile whisper.cpp dependency and download language model the first time they are run. When recording is in progress, invoking them stops it and starts transcribing. Otherwise if compilation, download (of model file) or transcription job is in progress, calling them again stops that.
+Unless you use a server, both of these functions will automatically compile whisper.cpp dependency and download language model the first time they are run. When recording is in progress, invoking them stops it and starts transcribing. Otherwise if compilation, download (of model file) or transcription job is in progress, calling them again stops that.
+
+While recording, the mode line has a button that stops it. =M-x whisper-stop= does the same, and never starts a new recording.
 
 Additionally, =whisper-select-language= function lets you set your language interactively.
 
@@ -47,60 +100,52 @@ _Note for MacOS users_: If whisper.el is failing silently, it might be because E
 
 If the transcription is not what you expected, =whisper-replay= plays the last recording (using =ffplay=, which is part of FFmpeg), so that you can check your microphone.
 
-*** Variables
+*** Dictation
 
-- =whisper-install-directory=: Location where whisper.cpp will be installed. Default is =~/.emacs.d/.cache/=.
-- =whisper-language=: Specify your spoken language; default is =en=. For all possible short-codes (ISO 639-1): [[https://github.com/ggerganov/whisper.cpp/blob/aa6adda26e1ee9843dddb013890e3312bee52cfe/whisper.cpp#L31][see here]]. You can also set it to =auto= to allow whisper.cpp to infer the language from first 30 seconds of audio. Note that you can set this interactively with =whisper-select-language= function too.
-- =whisper-model=: Which language model to use. Default is =base=. Valid values are: tiny, base, small, medium, large-v1, large-v2, large-v3, large-v3-turbo. Bigger models are more accurate, but takes more time and more RAM to run (aside from more disk space and download size), see: [[https://github.com/ggerganov/whisper.cpp#memory-usage][resource requirements]]. Note that tiny, base, small and medium come with =.en= variants (e.g. =small.en=) that might be faster, but are for English only.
-- =whisper-translate=: Default =nil= means transcription output language is same as spoken language. Setting it to =t= translates it to English first.
-- =whisper-use-threads=: Default =nil= means let whisper.cpp choose appropriate value (which it sets with formula min(4, num_of_cores)). If you want to use more than 4 threads (as you have more than 4 cpu cores), set this number manually.
+**** Live preview
 
-Additionally, depending on your input device and system you may need to modify these variables to get recording to work:
+With =whisper-live-preview= set to =t=, the text is shown while you speak. It is made by transcribing what you have said so far again and again, so it keeps the server busy, and costs more with a service that you pay for.
 
-- =whisper--ffmpeg-input-format=: This is what you would pass to the =-f= flag of FFmpeg to input to record audio. Default is =pulse= on Linux, =avfoundation= on OSX and =dshow= on Windows.
-- =whisper--ffmpeg-input-device=: This is what you would pass to the =-i= flag of FFmpeg to record audio. If you are using pulseaudio or pipewire-pulse in linux, then the default is =default= source, otherwise this will likely need to be set. For MacOS users, the wiki contains a recipe that lets you set this interactively: [[https://github.com/natrys/whisper.el/wiki/MacOS-Configuration#what-should-be-the-value-of-whisper--ffmpeg-input-device][see here]].
+- =whisper-live-preview-interval=: Least number of seconds between updates (default =1=).
+- =whisper-live-preview-split=: After this number of seconds (default =25=), the text up to the last finished sentence is inserted, and only the rest is transcribed from then on. This keeps long recordings fast. It needs a model that supports =verbose_json= responses. Set it to =nil= to always transcribe the whole recording when you stop.
 
-Few other variables for customising workflow:
+**** Paragraphs from pauses
 
-- =whisper-insert-text-at-point=: By default whisper.el inserts the transcribed text at the point where =whisper-run= or =whisper-file= was invoked. But if you set this to =nil=, the text will be displayed in a separate buffer instead
-   - If you don't want to display the buffer at all and want to take control of your your own workflow through functions in =whisper-after-transcription-hook=, then also set =whisper-display-transcription-buffer= to =nil=.
-   - By default these temporary output buffers are differentiated by timestamp; you have to take care of cleanup once you are done. If you want to keep reusing the same buffer, do:
-     #+begin_src elisp
-(setq whisper-transcription-buffer-name-function #'whisper--simple-transcription-buffer-name)
-     #+end_src
-- =whisper-return-cursor=: When whisper.el inserts transcribed text at the point where =whisper-run= was invoked, where we put the cursor depends on this variable. It can have the following values:
-   - ='start= (default): Puts cursor at the start of the inserted text (so exactly where =whisper-run= was invoked)
-   - ='end=: Puts cursor at the end of the inserted text
-   - =nil=: Don't move the cursor at all. Useful when you have drifted away after calling =whisper-run= and don't want to lose your current position
-- =whisper-server-mode=: Choose between different transcription modes:
-   - =nil= (default): Use whisper.cpp directly
-   - =local=: Spawns a whisper.cpp local HTTP server and uses that over network
-   - =remote=: In case you already have whisper.cpp HTTP server running in a remote machine
-      - =whisper-server-baseurl=: Base URL for the whisper.cpp server (for both =local= or =remote= modes). Should be a full URL including protocol, host, and port (e.g. ~http://localhost:8642~ or ~https://whisper.example.com~)
-   - =openai=: Use OpenAI compatible transcription API (requires API key)
-      - =whisper-openai-api-baseurl=: When using OpenAI server mode by default we use their API but you could use other services too (e.g. for Mistral set it to ~https://api.mistral.ai~)
-      - =whisper-openai-api-key=: API key for OpenAI compatible whisper API (required when using OpenAI server mode)
-      - =whisper-openai-model=: When using OpenAI server mode we default to their best proprietary model ~gpt-4o-transcribe~ but you could use ~whisper-1~ or other service appropriate models like ~voxtral-mini-latest~ which is Mistral's open-weight model
-- =whisper-paragraph-pause=: How many seconds of pause after a sentence that start a new paragraph, for example =2.5= (default =nil=, for never). Only for the server modes, and for models that report pauses correctly: with lemonade, =cohere-transcribe2-nano-FLM= does, but =Whisper-Large-v3-Turbo= does not. Never done in terminals, where a new line could run what has been said.
-- =whisper-segment-timestamps=: Whether to ask the server for the time of each segment of the text (default =nil=). The inserted text then has the text properties =whisper-start= and =whisper-end=, in seconds, for use in your own code. Only for the server modes, and not supported by all models.
-- =whisper-live-preview=: Whether to show a preview of the text while recording (default =nil=), for the server modes. It is made by transcribing what you have said so far again and again, so it keeps the server busy, and costs more with a service that you pay for.
-   - =whisper-live-preview-interval=: Least number of seconds between updates (default =1=).
-   - =whisper-live-preview-split=: After this number of seconds (default =25=), the text up to the last finished sentence is inserted, and only the rest is transcribed from then on. This keeps long recordings fast. It needs a model that supports =verbose_json= responses. Set it to =nil= to always transcribe the whole recording when you stop.
-- To use other settings for just one recording, bind them around =whisper-run= in a command of your own. Settings that are local to a buffer, for example the language, are also used for recordings started there.
+Set =whisper-paragraph-pause= to the number of seconds of pause that start a new paragraph, for example =2.5= (default =nil=, for never):
 
 #+begin_src elisp
+(setq whisper-paragraph-pause 2.5)
+#+end_src
+
+This is only after the end of a sentence, and not if it ends with a word like "and". A pause to think also counts, so use a higher number if you get paragraphs that you do not want. It has no effect with models that do not report pauses, see [[*What needs a server][above]]. It is never done in terminals and EXWM windows, where a new line could run what has been said.
+
+**** Settings for one recording
+
+To use other settings for just one recording, bind them around =whisper-run= in a command of your own. Here, one key is for English and another for Swedish, with different models:
+
+#+begin_src elisp
+(defun my-whisper-english ()
+  (interactive)
+  (let ((whisper-language "en")
+        (whisper-openai-model "cohere-transcribe2-nano-FLM"))
+    (whisper-run)))
+
 (defun my-whisper-swedish ()
   (interactive)
-  (let ((whisper-language "sv"))
+  (let ((whisper-language "sv")
+        (whisper-openai-model "Whisper-Large-v3-Turbo"))
     (whisper-run)))
 #+end_src
 
-- If the text cannot be inserted, for example because the buffer has been closed, it is kept in the buffer =*whisper-rescued*=.
-- =whisper-save-recordings=: Whether to keep each recording as =<timestamp>.wav= next to the file of the current buffer, and start the text with =<timestamp>: = (default =nil=). The time is when recording started, in the format =whisper-save-recordings-format=. This has no effect in buffers without a file, for =whisper-file=, or for =whisper-voice-run=. Recordings are about 2 MB per minute, and are not removed if you remove the text.
-- =whisper-recording-timeout=: Default is =300= seconds. We do not want to start recording and then forget. The intermediate temporary file is stored in uncompressed =wav= format (roughly 2mb per minute but can vary), they can grow and fill disk even if ~/tmp/~ is used for it by default.
-- =whisper-show-progress-in-mode-line=: By default, the mode line shows when whisper.el is recording or transcribing, with the progress if whisper.cpp is used directly. Click on it to stop recording, or to cancel transcribing. =M-x whisper-stop= does the same.
-- =whisper-quantize=: Whether to quantize the model (default =nil=). Non-nil valid values are: q4_0, q4_1, q5_0, q5_1, q8_0. For an explanation of what quantization means, [[https://github.com/natrys/whisper.el#quantize-the-model][see below]]. If it's defined, whisper.el will automatically quantize the model before using that.
-- =whisper-install-whispercpp=: By default the installation of whisper.cpp is done automatically. If you are on a platform where our automatic install fails, but you are able to do so manually at =whisper-install-directory=, you can set this to ='manual= to ensure we don't try and fail to install it automatically. Also if you are planning to not use whisper.cpp at all by overriding =whisper-command= ([[https://github.com/natrys/whisper.el#use-something-other-than-whispercpp][see below]]), you can just set this to =nil= to ensure no whisper.cpp related runtime checks and downloads will be performed.
+Settings that are local to a buffer, for example the language, are also used for recordings started there.
+
+**** Keeping recordings
+
+With =whisper-save-recordings= set to =t=, each recording is kept as =<timestamp>.wav= next to the file of the current buffer, and the text starts with =<timestamp>: =. The time is when recording started, in the format =whisper-save-recordings-format=. This has no effect in buffers without a file, for =whisper-file=, or for =whisper-voice-run=. Recordings are about 2 MB per minute, and are not removed if you remove the text.
+
+**** If something goes wrong
+
+If the text cannot be inserted, for example because the buffer has been closed, it is kept in the buffer =*whisper-rescued*=. The last recording is also still there until you start another, and =whisper-replay= plays it.
 
 *** Voice commands
 
@@ -158,6 +203,47 @@ It uses =whisper-language=, but its own setting for which model to use for each 
 
 =--names= are in the order people first speak. If different people are taken for one, try a lower =--threshold=, and if one person is taken for several, a higher one. Expect some mistakes, mostly in short remarks and when people talk at the same time.
 
+*** Variables
+
+- =whisper-install-directory=: Location where whisper.cpp will be installed. Default is =~/.emacs.d/.cache/=.
+- =whisper-language=: Specify your spoken language; default is =en=. For all possible short-codes (ISO 639-1): [[https://github.com/ggerganov/whisper.cpp/blob/aa6adda26e1ee9843dddb013890e3312bee52cfe/whisper.cpp#L31][see here]]. You can also set it to =auto= to allow whisper.cpp to infer the language from first 30 seconds of audio. Note that you can set this interactively with =whisper-select-language= function too.
+- =whisper-model=: Which language model to use. Default is =base=. Valid values are: tiny, base, small, medium, large-v1, large-v2, large-v3, large-v3-turbo. Bigger models are more accurate, but takes more time and more RAM to run (aside from more disk space and download size), see: [[https://github.com/ggerganov/whisper.cpp#memory-usage][resource requirements]]. Note that tiny, base, small and medium come with =.en= variants (e.g. =small.en=) that might be faster, but are for English only.
+- =whisper-translate=: Default =nil= means transcription output language is same as spoken language. Setting it to =t= translates it to English first.
+- =whisper-use-threads=: Default =nil= means let whisper.cpp choose appropriate value (which it sets with formula min(4, num_of_cores)). If you want to use more than 4 threads (as you have more than 4 cpu cores), set this number manually.
+
+Additionally, depending on your input device and system you may need to modify these variables to get recording to work:
+
+- =whisper--ffmpeg-input-format=: This is what you would pass to the =-f= flag of FFmpeg to input to record audio. Default is =pulse= on Linux, =avfoundation= on OSX and =dshow= on Windows.
+- =whisper--ffmpeg-input-device=: This is what you would pass to the =-i= flag of FFmpeg to record audio. If you are using pulseaudio or pipewire-pulse in linux, then the default is =default= source, otherwise this will likely need to be set. For MacOS users, the wiki contains a recipe that lets you set this interactively: [[https://github.com/natrys/whisper.el/wiki/MacOS-Configuration#what-should-be-the-value-of-whisper--ffmpeg-input-device][see here]].
+
+Few other variables for customising workflow:
+
+- =whisper-insert-text-at-point=: By default whisper.el inserts the transcribed text at the point where =whisper-run= or =whisper-file= was invoked. But if you set this to =nil=, the text will be displayed in a separate buffer instead
+   - If you don't want to display the buffer at all and want to take control of your your own workflow through functions in =whisper-after-transcription-hook=, then also set =whisper-display-transcription-buffer= to =nil=.
+   - By default these temporary output buffers are differentiated by timestamp; you have to take care of cleanup once you are done. If you want to keep reusing the same buffer, do:
+     #+begin_src elisp
+(setq whisper-transcription-buffer-name-function #'whisper--simple-transcription-buffer-name)
+     #+end_src
+- =whisper-return-cursor=: When whisper.el inserts transcribed text at the point where =whisper-run= was invoked, where we put the cursor depends on this variable. It can have the following values:
+   - ='start= (default): Puts cursor at the start of the inserted text (so exactly where =whisper-run= was invoked)
+   - ='end=: Puts cursor at the end of the inserted text
+   - =nil=: Don't move the cursor at all. Useful when you have drifted away after calling =whisper-run= and don't want to lose your current position
+- =whisper-server-mode=: Choose between different transcription modes:
+   - =nil= (default): Use whisper.cpp directly
+   - =local=: Spawns a whisper.cpp local HTTP server and uses that over network
+   - =remote=: In case you already have whisper.cpp HTTP server running in a remote machine
+      - =whisper-server-baseurl=: Base URL for the whisper.cpp server (for both =local= or =remote= modes). Should be a full URL including protocol, host, and port (e.g. ~http://localhost:8642~ or ~https://whisper.example.com~)
+   - =openai=: Use OpenAI compatible transcription API, also of a server on your own computer (requires API key, but local servers often accept anything)
+      - =whisper-openai-api-baseurl=: When using OpenAI server mode by default we use their API but you could use other services too (e.g. for Mistral set it to ~https://api.mistral.ai~)
+      - =whisper-openai-api-key=: API key for OpenAI compatible whisper API (required when using OpenAI server mode)
+      - =whisper-openai-model=: When using OpenAI server mode we default to their best proprietary model ~gpt-4o-transcribe~ but you could use ~whisper-1~ or other service appropriate models like ~voxtral-mini-latest~ which is Mistral's open-weight model
+- =whisper-live-preview=, =whisper-paragraph-pause=, =whisper-save-recordings=: See [[*Dictation][Dictation]].
+- =whisper-segment-timestamps=: Whether to ask the server for the time of each segment of the text (default =nil=). The inserted text then has the text properties =whisper-start= and =whisper-end=, in seconds, for use in your own code. Only for the server modes, and not supported by all models.
+- =whisper-recording-timeout=: Default is =300= seconds. We do not want to start recording and then forget. The intermediate temporary file is stored in uncompressed =wav= format (roughly 2mb per minute but can vary), they can grow and fill disk even if ~/tmp/~ is used for it by default.
+- =whisper-show-progress-in-mode-line=: By default, the mode line shows when whisper.el is recording or transcribing, with the progress if whisper.cpp is used directly. Click on it to stop recording, or to cancel transcribing. =M-x whisper-stop= does the same.
+- =whisper-quantize=: Whether to quantize the model (default =nil=). Non-nil valid values are: q4_0, q4_1, q5_0, q5_1, q8_0. For an explanation of what quantization means, [[*Quantize the model][see below]]. If it's defined, whisper.el will automatically quantize the model before using that.
+- =whisper-install-whispercpp=: By default the installation of whisper.cpp is done automatically. If you are on a platform where our automatic install fails, but you are able to do so manually at =whisper-install-directory=, you can set this to ='manual= to ensure we don't try and fail to install it automatically. Also if you are planning to not use whisper.cpp at all by overriding =whisper-command= ([[*Use something other than whisper.cpp][see below]]), you can just set this to =nil= to ensure no whisper.cpp related runtime checks and downloads will be performed.
+
 *** Note on recording quality
 
 Pulseaudio and PipeWire users who haven't further configured their =default= source may find that results are better when at least =echocancel= filter is enabled, by loading relevant module. Then you could either set that as the default source (using e.g. =pactl=) or just use that source's name in =whisper--ffmpeg-input-device=. Otherwise, the following programs/plugins could be used to improve quality of audio recording in general:
@@ -172,7 +258,7 @@ Pulseaudio and PipeWire users who haven't further configured their =default= sou
 There are a few hooks provided for registering user defined actions:
 
 - =whisper-before-transcription-hook=: Functions here are run before anything else. Helpful to ensure suitable condition to run whisper (e.g. check if buffer is read-only).
-- =whisper-after-transcription-hook=: If you want to do some text formatting or transformation on the whisper output, add a function here. Each function would run in a temporary buffer containing transcription output, with point set to beginning of the buffer. For example, the default command output is one big line of text. If you want to do something like adding a paragraph break every N sentences, you could do:
+- =whisper-after-transcription-hook=: If you want to do some text formatting or transformation on the whisper output, add a function here. Each function would run in a temporary buffer containing transcription output, with point set to beginning of the buffer. For example, the default command output is one big line of text. If you want to do something like adding a paragraph break every N sentences (or see [[*Paragraphs from pauses][Paragraphs from pauses]]), you could do:
   #+begin_src elisp
 (defun whisper--break-sentences (n)
   "Put a paragraph break every N sentences."
@@ -185,7 +271,7 @@ There are a few hooks provided for registering user defined actions:
       (when (= (char-after) ?\ )
         (delete-horizontal-space)))))
 
-(add-hook 'whisper-post-process-hook
+(add-hook 'whisper-after-transcription-hook
           (lambda ()
             (whisper--break-sentences 5))) ;; add a paragraph break every 5 sentences
   #+end_src
@@ -216,7 +302,7 @@ Note that when you are using something other than whisper.cpp, the onus is on yo
 
 **** Server Modes
 
-whisper.el supports three different modes of operation:
+whisper.el supports four different modes of operation:
 
 ***** Direct Mode (default)
 
@@ -246,7 +332,9 @@ You need to ensure the server is running and is accessible (for the =/inference=
 
 When =whisper-server-mode= is set to =openai=, whisper.el will use OpenAI's official Whisper API (or another compatible provider). Benefits: no local model or CPU requirements, access to better models (though often proprietary) with lower error rates, potentially faster transcription etc.
 
-_Note_: You need to bring your API key (which will incur charges). Non-local services also have privacy issues.
+A server on your own computer, such as lemonade, is also used in this mode, see [[*With a local server][With a local server]]. That has no charges or privacy issues.
+
+_Note_: For other services, you need to bring your API key (which will incur charges). Non-local services also have privacy issues.
 
 To use OpenAI API compatible server mode:
 
@@ -274,7 +362,22 @@ You don't necessarily have to use OpenAI service. Whisper is served by other pro
 
 This setup has only been tried with Emacs 31. =make coverage= needs at least Emacs 30, although the package itself supports older versions.
 
+*** Differences from the original
+
+This fork started from version 0.4.9 of [[https://github.com/natrys/whisper.el][natrys/whisper.el]], whose [[https://github.com/natrys/whisper.el/wiki][wiki]] still mostly applies. Settings have the same names, and whisper.cpp is still the default. Added here are:
+
+- live preview, splitting of long recordings, and paragraphs from pauses
+- voice commands
+- transcription of meetings and subtitles
+- saving, replaying and rescuing recordings and text
+- settings for just one recording, and =whisper-text-function=
+- a button in the mode line to stop or cancel
+- error messages that say what the server, curl or FFmpeg said was wrong
+- fixes, for example for translation with a =remote= server, and for failed downloads of models, which deleted the installation
+- tests and lint
+
 *** Caveats
 
 - Whisper is open-source in the sense that weights and the engine source is available. But training data or methodology is not.
-- Real time transcribing is probably not feasible with it yet. The accuracy is better when it has a bigger window of surrounding context. Plus it would need beefy hardware to keep up, possibly using a smaller model. There is some interesting activity going on at whisper.cpp upstream, but in the end I don't see the appeal of that in my workflow (yet).
+- The live preview can change as you speak, since accuracy is better with more of the surrounding context. How well it keeps up depends on your hardware and the model.
+- Some models make up text for silence, for example "Thank you".
